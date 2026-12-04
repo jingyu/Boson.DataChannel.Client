@@ -26,14 +26,33 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.math.BigInteger;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.spec.ECGenParameterSpec;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Date;
+
+import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x509.Extension;
+import org.bouncycastle.asn1.x509.GeneralName;
+import org.bouncycastle.asn1.x509.GeneralNames;
+import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.junit.jupiter.api.Test;
 
 import io.bosonnetwork.BosonException;
 import io.bosonnetwork.Id;
+import io.bosonnetwork.crypto.CertUtil;
 import io.bosonnetwork.crypto.Signature;
+import io.bosonnetwork.utils.Base58;
 
 class ChannelCertificateTest {
 	@Test
@@ -69,5 +88,72 @@ class ChannelCertificateTest {
 		ChannelException emptyDer = assertThrows(ChannelException.class,
 				() -> ChannelCertificate.verifyPeerIdentityBinding(new byte[0], aliceId));
 		assertEquals(ChannelException.ErrorCode.AUTH_FAILED, emptyDer.getCode());
+	}
+
+	@Test
+	void rejectsLegacyOnlyIdentityBinding() throws Exception {
+		var identity = Signature.KeyPair.random();
+		var peerId = Id.of(identity.publicKey().bytes());
+		var tlsKey = ecdsaKeyPair();
+		byte[] cert = certificate(tlsKey, legacyBinding(identity, tlsKey.getPublic().getEncoded()));
+
+		ChannelException error = assertThrows(ChannelException.class,
+				() -> ChannelCertificate.verifyPeerIdentityBinding(cert, peerId));
+		assertEquals(ChannelException.ErrorCode.AUTH_FAILED, error.getCode());
+	}
+
+	@Test
+	void rejectsMalformedCertbindAlongsideLegacyBinding() throws Exception {
+		var identity = Signature.KeyPair.random();
+		var peerId = Id.of(identity.publicKey().bytes());
+		var tlsKey = ecdsaKeyPair();
+		byte[] cert = certificate(tlsKey, legacyBinding(identity, tlsKey.getPublic().getEncoded()),
+				"boson:certbind:1:not-enough-fields");
+
+		ChannelException error = assertThrows(ChannelException.class,
+				() -> ChannelCertificate.verifyPeerIdentityBinding(cert, peerId));
+		assertEquals(ChannelException.ErrorCode.AUTH_FAILED, error.getCode());
+		assertInstanceOf(IllegalArgumentException.class, error.getCause());
+	}
+
+	@Test
+	void acceptsValidCertbindAlongsideLegacyBinding() throws Exception {
+		var identity = Signature.KeyPair.random();
+		var peerId = Id.of(identity.publicKey().bytes());
+		var tlsKey = ecdsaKeyPair();
+		byte[] spki = tlsKey.getPublic().getEncoded();
+		String certbind = CertUtil.formatCertBinding(identity.publicKey().bytes(),
+				identity.privateKey().sign(CertUtil.certBindingMessage(spki)));
+		String legacy = legacyBinding(identity, spki);
+		byte[] cert = certificate(tlsKey, certbind, legacy);
+		byte[] legacyFirst = certificate(tlsKey, legacy, certbind);
+
+		assertDoesNotThrow(() -> ChannelCertificate.verifyPeerIdentityBinding(cert, peerId));
+		assertDoesNotThrow(() -> ChannelCertificate.verifyPeerIdentityBinding(legacyFirst, peerId));
+	}
+
+	private static KeyPair ecdsaKeyPair() throws Exception {
+		var generator = KeyPairGenerator.getInstance("EC");
+		generator.initialize(new ECGenParameterSpec("secp256r1"));
+		return generator.generateKeyPair();
+	}
+
+	private static byte[] certificate(KeyPair tlsKey, String... bindings) throws Exception {
+		var subject = new X500Name("CN=localhost");
+		Instant now = Instant.now();
+		var builder = new JcaX509v3CertificateBuilder(subject, BigInteger.ONE,
+				Date.from(now.minus(1, ChronoUnit.MINUTES)), Date.from(now.plus(1, ChronoUnit.DAYS)),
+				subject, tlsKey.getPublic());
+		GeneralName[] names = Arrays.stream(bindings)
+				.map(uri -> new GeneralName(GeneralName.uniformResourceIdentifier, uri))
+				.toArray(GeneralName[]::new);
+		builder.addExtension(Extension.issuerAlternativeName, false, new GeneralNames(names));
+		var signer = new JcaContentSignerBuilder("SHA256withECDSA").build(tlsKey.getPrivate());
+		return builder.build(signer).getEncoded();
+	}
+
+	private static String legacyBinding(Signature.KeyPair identity, byte[] spki) {
+		String signature = Base64.getUrlEncoder().withoutPadding().encodeToString(identity.privateKey().sign(spki));
+		return "boson:ed25519:" + Base58.encode(identity.publicKey().bytes()) + ":" + signature;
 	}
 }

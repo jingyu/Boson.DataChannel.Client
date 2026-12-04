@@ -234,11 +234,9 @@ public final class ChannelCertificate {
 			return null;
 		}
 
-		CertUtil.IdentityBinding legacy = null;
 		for (List<?> entry : names) {
-			if (entry.size() >= 2 && entry.get(0) instanceof Integer && ((Integer) entry.get(0)) == 6
-					&& entry.get(1) instanceof String) {
-				String uri = (String) entry.get(1);
+			if (entry.size() >= 2 && entry.get(0) instanceof Integer type && type == 6
+					&& entry.get(1) instanceof String uri) {
 				CertUtil.IdentityBinding binding;
 				try {
 					binding = CertUtil.parseIdentityBinding(uri);
@@ -246,17 +244,11 @@ public final class ChannelCertificate {
 					throw new ChannelException(ChannelException.ErrorCode.AUTH_FAILED,
 							"Malformed Boson identity binding URI: " + e.getMessage(), e);
 				}
-				if (binding == null) {
-					continue;
-				}
-				if (!binding.legacy()) {
+				if (binding != null) {
 					return binding;
-				}
-				if (legacy == null) {
-					legacy = binding;
 				}
 			}
 		}
-		return legacy;
+		return null;
 	}
 }
