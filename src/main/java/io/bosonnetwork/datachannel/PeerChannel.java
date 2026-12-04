@@ -213,7 +213,7 @@ public final class PeerChannel implements AutoCloseable {
 			Signature.@Nullable PrivateKey identityPrivateKey,
 			PeerChannelConfig config, SignalingChannel signaling,
 			IceServerProvider iceServerProvider, PeerChannelListener listener,
-			@Nullable Consumer<PeerChannel> onTerminateCallback) {
+			@Nullable Consumer<PeerChannel> onTerminateCallback) throws ChannelException {
 		this.vertx = Objects.requireNonNull(vertx, "vertx");
 		this.context = vertx.getOrCreateContext();
 		this.localPeerId = Objects.requireNonNull(localPeerId, "localPeerId");

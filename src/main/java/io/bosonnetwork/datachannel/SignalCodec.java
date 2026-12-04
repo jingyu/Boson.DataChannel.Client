@@ -82,7 +82,7 @@ public final class SignalCodec {
 	 * @return CBOR wire bytes
 	 * @throws ChannelException if CBOR serialization fails
 	 */
-	public static byte[] encode(SignalMessage message) {
+	public static byte[] encode(SignalMessage message) throws ChannelException {
 		Objects.requireNonNull(message, "message");
 		try {
 			ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
@@ -201,7 +201,7 @@ public final class SignalCodec {
 	 * @return decoded {@link SignalMessage}
 	 * @throws ChannelException if decoding or validation fails
 	 */
-	public static SignalMessage decode(byte[] cbor) {
+	public static SignalMessage decode(byte[] cbor) throws ChannelException {
 		Objects.requireNonNull(cbor, "cbor");
 		if (cbor.length == 0) {
 			throw new ChannelException(ChannelException.ErrorCode.SIGNALING_ERROR,
@@ -349,7 +349,7 @@ public final class SignalCodec {
 		}
 	}
 
-	private static void expectToken(JsonToken actual, JsonToken expected, String field) {
+	private static void expectToken(JsonToken actual, JsonToken expected, String field) throws ChannelException {
 		if (actual != expected) {
 			throw new ChannelException(ChannelException.ErrorCode.SIGNALING_ERROR,
 					"Unexpected CBOR token for " + field + ": " + actual);

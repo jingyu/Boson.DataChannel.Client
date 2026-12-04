@@ -129,7 +129,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	 * @return directional Ed25519 slot keypair
 	 */
 	static Signature.KeyPair deriveSlotKeyPair(Identity localIdentity, Id remotePeerId,
-			Id senderId, Id receiverId) {
+			Id senderId, Id receiverId) throws ChannelException {
 		MessageDigest nonceSha = Hash.sha256();
 		nonceSha.update(SLOT_NONCE_PREFIX);
 		nonceSha.update(senderId.bytesUnsafe());
@@ -210,11 +210,11 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 						pendingSubscriptions.remove(remotePeerId, created);
 						created.complete(null);
 					});
-		} catch (RuntimeException | Error e) {
+		} catch (ChannelException | RuntimeException | Error e) {
 			pendingSubscriptions.remove(remotePeerId, created);
 			created.completeExceptionally(e);
 			if (e instanceof Error) {
-				throw e;
+				throw (Error) e;
 			}
 		}
 		return created;
@@ -252,16 +252,29 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
 		}
 
-		OutboundSlot slot = outboundSlots.computeIfAbsent(remotePeerId, id -> {
-			CryptoIdentity slotIdentity = new CryptoIdentity(
-					deriveSlotKeyPair(localIdentity, id, localIdentity.getId(), id));
-			OutboundSlot created = new OutboundSlot(slotIdentity);
-			created.sendChain = seedSlotSequence(created);
-			return created;
-		});
+		OutboundSlot slot = outboundSlots.get(remotePeerId);
+		if (slot == null) {
+			try {
+				Signature.KeyPair slotKeyPair = deriveSlotKeyPair(
+						localIdentity, remotePeerId, localIdentity.getId(), remotePeerId);
+				slot = outboundSlots.computeIfAbsent(remotePeerId, id -> {
+					CryptoIdentity slotIdentity = new CryptoIdentity(slotKeyPair);
+					OutboundSlot created = new OutboundSlot(slotIdentity);
+					created.sendChain = seedSlotSequence(created);
+					return created;
+				});
+			} catch (ChannelException e) {
+				return CompletableFuture.failedFuture(e);
+			} catch (RuntimeException e) {
+				return CompletableFuture.failedFuture(new ChannelException(
+						ChannelException.ErrorCode.SIGNALING_ERROR,
+						"Failed to initialize DHT signaling slot for peer " + remotePeerId, e));
+			}
+		}
+		OutboundSlot resolvedSlot = slot;
 
-		synchronized (slot) {
-			CompletableFuture<Void> prev = slot.sendChain;
+		synchronized (resolvedSlot) {
+			CompletableFuture<Void> prev = resolvedSlot.sendChain;
 			CompletableFuture<Void> next = prev.handle((ignored, err) -> (Void) null)
 					.thenCompose(ignored -> {
 						if (closed) {
@@ -277,19 +290,24 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 										ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
 							}
 							Value value;
-							synchronized (slot) {
-								SignalMessage snapshot = slot.mergeForSnapshot(message);
+							synchronized (resolvedSlot) {
+								SignalMessage snapshot = resolvedSlot.mergeForSnapshot(message);
 								if (snapshot == null) {
 									return CompletableFuture.completedFuture(null);
 								}
-								byte[] encoded = encodeFittingBudget(snapshot);
-								int floor = currentEpochSequenceFloor();
-								if (floor > slot.nextSequence) {
-									slot.nextSequence = floor;
+								byte[] encoded;
+								try {
+									encoded = encodeFittingBudget(snapshot);
+								} catch (ChannelException e) {
+									return CompletableFuture.failedFuture(e);
 								}
-								int seq = slot.nextSequence++;
+								int floor = currentEpochSequenceFloor();
+								if (floor > resolvedSlot.nextSequence) {
+									resolvedSlot.nextSequence = floor;
+								}
+								int seq = resolvedSlot.nextSequence++;
 								value = Value.encryptedBuilder()
-										.identity(slot.identity)
+										.identity(resolvedSlot.identity)
 										.recipient(remotePeerId)
 										.sequenceNumber(seq)
 										.data(encoded)
@@ -307,7 +325,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 							});
 						});
 					});
-			slot.sendChain = next;
+			resolvedSlot.sendChain = next;
 			return next;
 		}
 	}
@@ -409,7 +427,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		}
 	}
 
-	static byte[] encodeFittingBudget(SignalMessage message) {
+	static byte[] encodeFittingBudget(SignalMessage message) throws ChannelException {
 		byte[] encoded = SignalCodec.encode(message);
 		if (encoded.length <= MAX_PLAINTEXT_BYTES) {
 			return encoded;

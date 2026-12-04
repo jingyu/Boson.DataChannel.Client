@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -157,12 +158,17 @@ public final class TurnCredentialFetcher implements IceServerProvider, AutoClose
 
 		return tokenFuture.handle((token, err) -> {
 			if (err != null) {
-				throw new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
-						"Failed to obtain TURN access token: " + err.getMessage(), err);
+				Throwable cause = (err instanceof CompletionException && err.getCause() != null)
+						? err.getCause()
+						: err;
+				throw new CompletionException(new ChannelException(
+						ChannelException.ErrorCode.TURN_ERROR,
+						"Failed to obtain TURN access token: " + cause.getMessage(), cause));
 			}
 			if (token == null || token.isEmpty()) {
-				throw new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
-						"TURN access token supplier returned an empty token");
+				throw new CompletionException(new ChannelException(
+						ChannelException.ErrorCode.TURN_ERROR,
+						"TURN access token supplier returned an empty token"));
 			}
 			return token;
 		}).thenCompose(this::fetchWithToken);

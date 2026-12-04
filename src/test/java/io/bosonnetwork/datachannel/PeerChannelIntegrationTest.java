@@ -1217,9 +1217,19 @@ class PeerChannelIntegrationTest {
 			SignalingChannel aliceEndpoint = new SignalingChannel() {
 				@Override
 				public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
-					byte[] wire = SignalCodec.encode(message);
+					byte[] wire;
+					try {
+						wire = SignalCodec.encode(message);
+					} catch (ChannelException e) {
+						return CompletableFuture.failedFuture(e);
+					}
 					deliveryExec.execute(() -> {
-						SignalMessage decoded = SignalCodec.decode(wire);
+						SignalMessage decoded;
+						try {
+							decoded = SignalCodec.decode(wire);
+						} catch (ChannelException e) {
+							throw new AssertionError(e);
+						}
 						for (BiConsumer<Id, SignalMessage> l : bobListeners) {
 							l.accept(aliceId, decoded);
 						}
@@ -1242,9 +1252,19 @@ class PeerChannelIntegrationTest {
 							connectedBeforeSecondAnswer.set(bobConnectedCount.get());
 						}
 					}
-					byte[] wire = SignalCodec.encode(message);
+					byte[] wire;
+					try {
+						wire = SignalCodec.encode(message);
+					} catch (ChannelException e) {
+						return CompletableFuture.failedFuture(e);
+					}
 					deliveryExec.execute(() -> {
-						SignalMessage decoded = SignalCodec.decode(wire);
+						SignalMessage decoded;
+						try {
+							decoded = SignalCodec.decode(wire);
+						} catch (ChannelException e) {
+							throw new AssertionError(e);
+						}
 						for (BiConsumer<Id, SignalMessage> l : aliceListeners) {
 							l.accept(bobId, decoded);
 						}
@@ -1727,7 +1747,12 @@ class PeerChannelIntegrationTest {
 			return new SignalingChannel() {
 				@Override
 				public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
-					byte[] wire = SignalCodec.encode(message);
+					byte[] wire;
+					try {
+						wire = SignalCodec.encode(message);
+					} catch (ChannelException e) {
+						return CompletableFuture.failedFuture(e);
+					}
 					java.util.concurrent.ExecutorService q = queues.computeIfAbsent(remotePeerId,
 							k -> java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
 								Thread t = new Thread(r, "signal-bus");
@@ -1735,7 +1760,12 @@ class PeerChannelIntegrationTest {
 								return t;
 							}));
 					q.execute(() -> {
-						SignalMessage decoded = SignalCodec.decode(wire);
+						SignalMessage decoded;
+						try {
+							decoded = SignalCodec.decode(wire);
+						} catch (ChannelException e) {
+							throw new AssertionError(e);
+						}
 						BiFunction<Id, SignalMessage, SignalMessage> fn = interceptor;
 						if (fn != null) {
 							decoded = fn.apply(localId, decoded);

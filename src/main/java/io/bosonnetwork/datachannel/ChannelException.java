@@ -24,11 +24,13 @@ package io.bosonnetwork.datachannel;
 
 import org.jspecify.annotations.Nullable;
 
+import io.bosonnetwork.BosonException;
+
 /**
- * Exception raised when a {@link PeerChannel}, {@link PeerStream}, signaling exchange,
- * or TURN credential fetch fails.
+ * Checked exception raised when a {@link PeerChannel}, {@link PeerStream}, signaling exchange,
+ * certificate operation, or TURN credential fetch fails.
  */
-public class ChannelException extends RuntimeException {
+public class ChannelException extends BosonException {
 	private static final long serialVersionUID = 1L;
 
 	/** Error categories for {@link ChannelException}. */

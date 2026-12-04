@@ -269,7 +269,7 @@ public final class PeerChannelManager implements AutoCloseable {
 
 			created.startOfferer();
 			return true;
-		} catch (RuntimeException | Error t) {
+		} catch (ChannelException | RuntimeException | Error t) {
 			if (key != null && channel != null) {
 				channelsBySession.remove(key, channel);
 				channel.disposeUnusedSilently();
@@ -292,7 +292,7 @@ public final class PeerChannelManager implements AutoCloseable {
 						}
 					}
 				}
-				throw t;
+				throw (Error) t;
 			}
 			return false;
 		}
@@ -434,7 +434,7 @@ public final class PeerChannelManager implements AutoCloseable {
 				PeerChannel answerer;
 				try {
 					answerer = acceptOfferWithListener(fromPeerId, key, offer, outbound.listener);
-				} catch (RuntimeException e) {
+				} catch (ChannelException | RuntimeException e) {
 					try {
 						outbound.result.completeExceptionally(e);
 					} finally {
@@ -542,7 +542,7 @@ public final class PeerChannelManager implements AutoCloseable {
 	}
 
 	private @Nullable PeerChannel acceptOfferWithListener(Id fromPeerId, SessionKey key,
-			SignalMessage offer, PeerChannelListener listener) {
+			SignalMessage offer, PeerChannelListener listener) throws ChannelException {
 		PeerChannel answerer = new PeerChannel(
 				vertx, localPeerId, fromPeerId, offer.getSessionId(),
 				false, 0L, identityPrivateKey, config,
@@ -614,7 +614,7 @@ public final class PeerChannelManager implements AutoCloseable {
 		PeerChannel answerer;
 		try {
 			answerer = acceptOfferWithListener(fromPeerId, key, offer, listener);
-		} catch (RuntimeException e) {
+		} catch (ChannelException | RuntimeException e) {
 			log.warn("Failed to start answerer channel for peer {}", fromPeerId, e);
 			return false;
 		}

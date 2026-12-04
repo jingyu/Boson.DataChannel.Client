@@ -72,7 +72,7 @@ public final class ChannelCertificate {
 	 * @return a new {@link ChannelCertificate}
 	 * @throws ChannelException if certificate generation fails
 	 */
-	public static ChannelCertificate generate() {
+	public static ChannelCertificate generate() throws ChannelException {
 		return generate(null);
 	}
 
@@ -84,7 +84,7 @@ public final class ChannelCertificate {
 	 * @return a new {@link ChannelCertificate}
 	 * @throws ChannelException if certificate generation fails
 	 */
-	public static ChannelCertificate generate(Signature.@Nullable PrivateKey identityKey) {
+	public static ChannelCertificate generate(Signature.@Nullable PrivateKey identityKey) throws ChannelException {
 		PemKeyCertificate pem;
 		try {
 			pem = CertUtil.certificateSelfSignedEcdsa(DEFAULT_IP_SAN, DEFAULT_HOST_SAN, false, identityKey);
@@ -104,7 +104,7 @@ public final class ChannelCertificate {
 	 * @return a {@link ChannelCertificate}
 	 * @throws ChannelException if the certificate cannot be parsed
 	 */
-	public static ChannelCertificate fromPem(String certPem, String privateKeyPem) {
+	public static ChannelCertificate fromPem(String certPem, String privateKeyPem) throws ChannelException {
 		Objects.requireNonNull(certPem, "certPem");
 		Objects.requireNonNull(privateKeyPem, "privateKeyPem");
 
@@ -164,7 +164,7 @@ public final class ChannelCertificate {
 	 * @throws ChannelException with {@link ChannelException.ErrorCode#AUTH_FAILED} if missing,
 	 *                          expired, mismatched, or cryptographically invalid
 	 */
-	public static void verifyPeerIdentityBinding(byte[] peerCertDer, Id expectedPeerId) {
+	public static void verifyPeerIdentityBinding(byte[] peerCertDer, Id expectedPeerId) throws ChannelException {
 		Objects.requireNonNull(peerCertDer, "peerCertDer");
 		Objects.requireNonNull(expectedPeerId, "expectedPeerId");
 		if (peerCertDer.length == 0) {
@@ -211,7 +211,7 @@ public final class ChannelCertificate {
 		}
 	}
 
-	private static X509Certificate parseCertificate(byte[] encoded) {
+	private static X509Certificate parseCertificate(byte[] encoded) throws ChannelException {
 		try {
 			CertificateFactory cf = CertificateFactory.getInstance("X.509");
 			return (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(encoded));
@@ -221,7 +221,8 @@ public final class ChannelCertificate {
 		}
 	}
 
-	private static CertUtil.@Nullable IdentityBinding extractIdentityBinding(X509Certificate cert) {
+	private static CertUtil.@Nullable IdentityBinding extractIdentityBinding(X509Certificate cert)
+			throws ChannelException {
 		Collection<List<?>> names;
 		try {
 			names = cert.getIssuerAlternativeNames();

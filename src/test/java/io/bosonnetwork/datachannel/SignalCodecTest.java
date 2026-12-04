@@ -136,7 +136,7 @@ class SignalCodecTest {
 	}
 
 	@Test
-	void dhtSlotKeyDerivationIsSymmetricAndDirectional() {
+	void dhtSlotKeyDerivationIsSymmetricAndDirectional() throws Exception {
 		var alice = new CryptoIdentity();
 		var bob = new CryptoIdentity();
 
@@ -189,7 +189,7 @@ class SignalCodecTest {
 	}
 
 	@Test
-	void tieBreakerRejectsNegativeOutboundAndDecodesFullUnsigned64BitFromRust() {
+	void tieBreakerRejectsNegativeOutboundAndDecodesFullUnsigned64BitFromRust() throws Exception {
 		byte[] sessionId = fillBytes(16, 31);
 		byte[] fp = fillBytes(32, 32);
 		SignalMessage negativeTie = SignalMessage.builder(SignalType.OFFER, sessionId)
@@ -258,7 +258,7 @@ class SignalCodecTest {
 	}
 
 	@Test
-	void createdAtRoundTripsAndRejectsNegative() {
+	void createdAtRoundTripsAndRejectsNegative() throws Exception {
 		byte[] sessionId = fillBytes(16, 40);
 		byte[] fp = fillBytes(32, 41);
 		long ts = 1_760_000_123L;

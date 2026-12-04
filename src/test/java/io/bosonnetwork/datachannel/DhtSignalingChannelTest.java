@@ -263,6 +263,37 @@ class DhtSignalingChannelTest {
 			assertTrue(ex.getCause() instanceof ChannelException);
 			assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR,
 					((ChannelException) ex.getCause()).getCode());
+
+			// Encoding failures inside send() must also surface as a failed future, not a synchronous throw.
+			SignalMessage invalidOffer = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 32))
+					.iceCredentials("ufragA", "passwordAAAAAAAAAAAAAAAA")
+					.certFingerprint(fillBytes(32, 33))
+					.tieBreaker(-1L)
+					.build();
+			CompletableFuture<Void> encodeFailed = ch.send(bob.getId(), invalidOffer);
+			CompletionException encodeEx = assertThrows(CompletionException.class, encodeFailed::join);
+			assertTrue(encodeEx.getCause() instanceof ChannelException);
+			assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR,
+					((ChannelException) encodeEx.getCause()).getCode());
+		}
+	}
+
+	@Test
+	void destroyedIdentityFailsSendThroughItsFuture() {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode();
+		SignalMessage close = SignalMessage.builder(SignalType.CLOSE, fillBytes(16, 34)).build();
+
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+			alice.destroy();
+			CompletableFuture<Void> result = ch.send(bob.getId(), close);
+			CompletionException failure = assertThrows(CompletionException.class, result::join);
+			assertTrue(failure.getCause() instanceof ChannelException);
+			ChannelException cause = (ChannelException) failure.getCause();
+			assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR, cause.getCode());
+			assertTrue(cause.getCause() instanceof IllegalStateException);
+			assertEquals(0, dht.storeCalls.get());
 		}
 	}
 
@@ -455,7 +486,8 @@ class DhtSignalingChannelTest {
 		}
 	}
 
-	private static Value encryptedValue(CryptoIdentity slotIdentity, Id recipient, int seq, SignalMessage msg) {
+	private static Value encryptedValue(CryptoIdentity slotIdentity, Id recipient, int seq, SignalMessage msg)
+			throws ChannelException {
 		return Value.encryptedBuilder()
 				.identity(slotIdentity)
 				.recipient(recipient)

@@ -31,6 +31,7 @@ import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -127,6 +128,24 @@ class TurnCredentialFetcherTest {
 	}
 
 	@Test
+	void cancellationBeforeTokenArrivalSkipsCredentialRequest() throws Exception {
+		CompletableFuture<String> token = new CompletableFuture<>();
+		CountDownLatch requestReceived = new CountDownLatch(1);
+		server = vertx.createHttpServer().requestHandler(req -> {
+			requestReceived.countDown();
+			req.response().setStatusCode(401).end();
+		}).listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+		String url = "http://127.0.0.1:" + server.actualPort();
+		try (TurnCredentialFetcher fetcher = TurnCredentialFetcher.builder(vertx, url, () -> token).build()) {
+			CompletableFuture<List<IceServer>> result = fetcher.getIceServers();
+			assertTrue(result.cancel(false));
+			token.complete("test-token");
+			assertFalse(requestReceived.await(1, TimeUnit.SECONDS));
+		}
+	}
+
+	@Test
 	void mapsHttpErrorToTurnErrorAndRejectsWhenClosed() throws Exception {
 		server = vertx.createHttpServer().requestHandler(req ->
 				req.response().setStatusCode(401).end("unauthorized")
@@ -146,6 +165,23 @@ class TurnCredentialFetcherTest {
 				() -> fetcher.getIceServers().join());
 		assertTrue(closedEx.getCause() instanceof ChannelException);
 		assertEquals(ChannelException.ErrorCode.CLOSED, ((ChannelException) closedEx.getCause()).getCode());
+
+		try (TurnCredentialFetcher failedTokenFetcher = TurnCredentialFetcher.builder(
+				vertx, url, () -> CompletableFuture.failedFuture(new IllegalStateException("token boom"))).build();
+			 TurnCredentialFetcher emptyTokenFetcher = TurnCredentialFetcher.builder(
+					 vertx, url, () -> CompletableFuture.completedFuture("")).build()) {
+			CompletionException failedTokenEx = assertThrows(CompletionException.class,
+					() -> failedTokenFetcher.getIceServers().join());
+			assertTrue(failedTokenEx.getCause() instanceof ChannelException);
+			assertEquals(ChannelException.ErrorCode.TURN_ERROR,
+					((ChannelException) failedTokenEx.getCause()).getCode());
+
+			CompletionException emptyTokenEx = assertThrows(CompletionException.class,
+					() -> emptyTokenFetcher.getIceServers().join());
+			assertTrue(emptyTokenEx.getCause() instanceof ChannelException);
+			assertEquals(ChannelException.ErrorCode.TURN_ERROR,
+					((ChannelException) emptyTokenEx.getCause()).getCode());
+		}
 	}
 
 	@Test
