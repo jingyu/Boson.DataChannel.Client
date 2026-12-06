@@ -152,25 +152,24 @@ public final class SignalMessage {
 
 	@Override
 	public boolean equals(Object other) {
-		if (this == other) {
+		if (this == other)
 			return true;
-		}
-		if (!(other instanceof SignalMessage)) {
-			return false;
-		}
-		SignalMessage that = (SignalMessage) other;
-		return version == that.version
-				&& type == that.type
-				&& Arrays.equals(sessionId, that.sessionId)
-				&& Objects.equals(iceUfrag, that.iceUfrag)
-				&& Objects.equals(icePassword, that.icePassword)
-				&& Arrays.equals(certFingerprint, that.certFingerprint)
-				&& candidates.equals(that.candidates)
-				&& endOfCandidates == that.endOfCandidates
-				&& Objects.equals(alpn, that.alpn)
-				&& tieBreaker == that.tieBreaker
-				&& reasonCode == that.reasonCode
-				&& createdAt == that.createdAt;
+
+		if (other instanceof SignalMessage that)
+			return version == that.version
+					&& type == that.type
+					&& Arrays.equals(sessionId, that.sessionId)
+					&& Objects.equals(iceUfrag, that.iceUfrag)
+					&& Objects.equals(icePassword, that.icePassword)
+					&& Arrays.equals(certFingerprint, that.certFingerprint)
+					&& candidates.equals(that.candidates)
+					&& endOfCandidates == that.endOfCandidates
+					&& Objects.equals(alpn, that.alpn)
+					&& tieBreaker == that.tieBreaker
+					&& reasonCode == that.reasonCode
+					&& createdAt == that.createdAt;
+
+		return false;
 	}
 
 	@Override
@@ -234,7 +233,8 @@ public final class SignalMessage {
 		 * @return this builder
 		 */
 		public Builder iceCredentials(String ufrag, String password) {
-			if (ufrag == null || ufrag.isEmpty() || password == null || password.isEmpty()) {
+			if (Objects.requireNonNull(ufrag, "ufrag").isEmpty() ||
+					Objects.requireNonNull(password, "password").isEmpty()) {
 				throw new IllegalArgumentException("ufrag and password must be non-empty");
 			}
 			this.iceUfrag = ufrag;

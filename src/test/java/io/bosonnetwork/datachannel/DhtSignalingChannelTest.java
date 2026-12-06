@@ -43,6 +43,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Test;
 
@@ -302,7 +303,7 @@ class DhtSignalingChannelTest {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
 		FakeDhtNode dht = new FakeDhtNode();
-		dht.nextSubscribeThrow = new IllegalStateException("DHT node is not running");
+		dht.subscribeFailure = () -> new IllegalStateException("DHT node is not running");
 
 		try (DhtSignalingChannel ch = new DhtSignalingChannel(
 				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
@@ -311,8 +312,30 @@ class DhtSignalingChannelTest {
 			assertTrue(ex.getCause() instanceof IllegalStateException);
 
 			// Subsequent retry must invoke node.subscribeValue again instead of returning a wedged future.
-			dht.nextSubscribeThrow = null;
+			dht.subscribeFailure = null;
 			ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
+			assertEquals(2, dht.subscribeCalls.get());
+		}
+	}
+
+	@Test
+	void allowsSubscribeRetryAfterOverlappingCallerCancelsAndNodeThrows() throws Exception {
+		var alice = new CryptoIdentity();
+		var bob = new CryptoIdentity();
+		var dht = new FakeDhtNode();
+
+		try (var channel = new DhtSignalingChannel(dht.asNode(), alice)) {
+			dht.subscribeFailure = () -> {
+				assertTrue(channel.subscribePeer(bob.getId()).cancel(false));
+				return new IllegalStateException("DHT node is not running");
+			};
+
+			var cancelled = channel.subscribePeer(bob.getId());
+			assertTrue(cancelled.isCancelled());
+			assertEquals(1, dht.subscribeCalls.get());
+
+			dht.subscribeFailure = null;
+			channel.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
 			assertEquals(2, dht.subscribeCalls.get());
 		}
 	}
@@ -507,7 +530,7 @@ class DhtSignalingChannelTest {
 		volatile CompletableFuture<Void> subscribeGate = CompletableFuture.completedFuture(null);
 		volatile AnnounceResult nextAnnounceResult = AnnounceResult.of(List.of(
 				new AnnounceResult.Target(Id.random(), AnnounceResult.Outcome.ACKNOWLEDGED, null)));
-		volatile RuntimeException nextSubscribeThrow;
+		volatile Supplier<RuntimeException> subscribeFailure;
 
 		@SuppressWarnings("unchecked")
 		Node asNode() {
@@ -528,8 +551,9 @@ class DhtSignalingChannelTest {
 							}
 							case "subscribeValue": {
 								subscribeCalls.incrementAndGet();
-								if (nextSubscribeThrow != null) {
-									throw nextSubscribeThrow;
+								var failure = subscribeFailure;
+								if (failure != null) {
+									throw failure.get();
 								}
 								Id id = (Id) args[0];
 								int knownSeq = args.length == 3 ? (Integer) args[1] : -1;
