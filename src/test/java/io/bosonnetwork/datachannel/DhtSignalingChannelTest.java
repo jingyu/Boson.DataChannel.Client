@@ -22,13 +22,6 @@
 
 package io.bosonnetwork.datachannel;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
 import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -36,11 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -53,9 +42,12 @@ import io.bosonnetwork.Node;
 import io.bosonnetwork.Subscription;
 import io.bosonnetwork.SubscriptionListener;
 import io.bosonnetwork.Value;
+import io.bosonnetwork.crypto.CryptoException;
 import io.bosonnetwork.crypto.CryptoIdentity;
 import io.bosonnetwork.ice.CandidateType;
 import io.bosonnetwork.ice.TransportType;
+
+import static org.junit.jupiter.api.Assertions.*;
 
 class DhtSignalingChannelTest {
 	private static byte[] fillBytes(int len, int seed) {
@@ -213,6 +205,27 @@ class DhtSignalingChannelTest {
 	}
 
 	@Test
+	void closeSettlesPendingSubscribeAndCancelsLateDhtHandle() {
+		var alice = new CryptoIdentity();
+		var bob = new CryptoIdentity();
+		var dht = new FakeDhtNode();
+		var releaseSubscribe = new CompletableFuture<Void>();
+		dht.subscribeGate = releaseSubscribe;
+
+		try (var channel = new DhtSignalingChannel(dht.asNode(), alice)) {
+			var pending = channel.subscribePeer(bob.getId());
+			assertFalse(pending.isDone());
+
+			channel.close();
+			assertTrue(pending.isCompletedExceptionally());
+
+			releaseSubscribe.complete(null);
+			assertTrue(dht.lastCancelled.get());
+			assertTrue(dht.listeners.isEmpty());
+		}
+	}
+
+	@Test
 	void budgetTrimmingPreservesTurnRelayedAndSrflxCandidatesOverExcessHosts() throws Exception {
 		byte[] sessionId = fillBytes(16, 20);
 		byte[] fp = fillBytes(32, 21);
@@ -325,18 +338,20 @@ class DhtSignalingChannelTest {
 		var dht = new FakeDhtNode();
 
 		try (var channel = new DhtSignalingChannel(dht.asNode(), alice)) {
-			dht.subscribeFailure = () -> {
-				assertTrue(channel.subscribePeer(bob.getId()).cancel(false));
-				return new IllegalStateException("DHT node is not running");
-			};
+			// to avoid the recursive call on subscribePeer() and simulate canceled future
+			dht.subscribeFailure = () -> new CancellationException("Simulate cancellated by user");
+			CompletableFuture<Void> canceled = channel.subscribePeer(bob.getId());
+			assertTrue(canceled.isCancelled());
 
-			var cancelled = channel.subscribePeer(bob.getId());
-			assertTrue(cancelled.isCancelled());
-			assertEquals(1, dht.subscribeCalls.get());
+			// should NOT previous canceled future
+			var canceled2 = channel.subscribePeer(bob.getId());
+			assertTrue(canceled2.isCancelled());
+			assertNotSame(canceled, canceled2);
+			assertEquals(2, dht.subscribeCalls.get());
 
 			dht.subscribeFailure = null;
 			channel.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
-			assertEquals(2, dht.subscribeCalls.get());
+			assertEquals(3, dht.subscribeCalls.get());
 		}
 	}
 
@@ -430,6 +445,45 @@ class DhtSignalingChannelTest {
 			ch.resetInboundSequence(bob.getId());
 			ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
 			assertEquals(-1, dht.lastKnownSeq.get());
+		}
+	}
+
+	@Test
+	void discardsAnUpdateStillDecodingWhenThePeerIsUnsubscribed() throws Exception {
+		var decryptStarted = new CountDownLatch(1);
+		var resumeDecrypt = new CompletableFuture<Void>();
+		var alice = new CryptoIdentity() {
+			@Override
+			public byte[] decrypt(Id sender, byte[] nonce, byte[] data) throws CryptoException {
+				decryptStarted.countDown();
+				resumeDecrypt.join();
+				return super.decrypt(sender, nonce, data);
+			}
+		};
+		var bob = new CryptoIdentity();
+		var dht = new FakeDhtNode();
+		var bobToAliceSlot = new CryptoIdentity(
+				DhtSignalingChannel.deriveSlotKeyPair(bob, alice.getId(), bob.getId(), alice.getId()));
+		var message = SignalMessage.builder(SignalType.CLOSE, fillBytes(16, 55)).build();
+		var value = encryptedValue(bobToAliceSlot, alice.getId(), 7, message);
+		var received = new AtomicInteger();
+
+		try (var channel = new DhtSignalingChannel(dht.asNode(), alice)) {
+			channel.onMessage((from, msg) -> received.incrementAndGet());
+			channel.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
+			var oldDelivery = CompletableFuture.runAsync(() -> dht.deliverRaw(bobToAliceSlot.getId(), value));
+			try {
+				assertTrue(decryptStarted.await(5, TimeUnit.SECONDS));
+				channel.unsubscribePeer(bob.getId());
+				channel.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
+			} finally {
+				resumeDecrypt.complete(null);
+			}
+			oldDelivery.get(5, TimeUnit.SECONDS);
+			assertEquals(0, received.get());
+
+			dht.deliverRaw(bobToAliceSlot.getId(), value);
+			assertEquals(1, received.get());
 		}
 	}
 
