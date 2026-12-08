@@ -332,18 +332,16 @@ class DhtSignalingChannelTest {
 	}
 
 	@Test
-	void allowsSubscribeRetryAfterOverlappingCallerCancelsAndNodeThrows() throws Exception {
+	void allowsSubscribeRetryAfterNodeCancellation() throws Exception {
 		var alice = new CryptoIdentity();
 		var bob = new CryptoIdentity();
 		var dht = new FakeDhtNode();
 
 		try (var channel = new DhtSignalingChannel(dht.asNode(), alice)) {
-			// to avoid the recursive call on subscribePeer() and simulate canceled future
-			dht.subscribeFailure = () -> new CancellationException("Simulate cancellated by user");
+			dht.subscribeFailure = () -> new CancellationException("DHT subscription cancelled");
 			CompletableFuture<Void> canceled = channel.subscribePeer(bob.getId());
 			assertTrue(canceled.isCancelled());
 
-			// should NOT previous canceled future
 			var canceled2 = channel.subscribePeer(bob.getId());
 			assertTrue(canceled2.isCancelled());
 			assertNotSame(canceled, canceled2);
@@ -352,6 +350,31 @@ class DhtSignalingChannelTest {
 			dht.subscribeFailure = null;
 			channel.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
 			assertEquals(3, dht.subscribeCalls.get());
+		}
+	}
+
+	@Test
+	void cancellingOneSubscribeWaiterKeepsTheSharedSubscription() throws Exception {
+		var alice = new CryptoIdentity();
+		var bob = new CryptoIdentity();
+		var dht = new FakeDhtNode();
+		var releaseSubscribe = new CompletableFuture<Void>();
+		dht.subscribeGate = releaseSubscribe;
+
+		try (var channel = new DhtSignalingChannel(dht.asNode(), alice)) {
+			var first = channel.subscribePeer(bob.getId());
+			var second = channel.subscribePeer(bob.getId());
+			assertTrue(first.cancel(false));
+			assertFalse(second.isDone());
+
+			releaseSubscribe.complete(null);
+			second.get(5, TimeUnit.SECONDS);
+			assertTrue(first.isCancelled());
+			assertFalse(dht.lastCancelled.get());
+			assertEquals(1, dht.subscribeCalls.get());
+
+			channel.unsubscribePeer(bob.getId());
+			assertTrue(dht.lastCancelled.get());
 		}
 	}
 
@@ -560,6 +583,95 @@ class DhtSignalingChannelTest {
 			assertEquals(-1, dht.lastKnownSeq.get());
 			assertEquals(3, bobReceived.size(),
 					"Explicit resetInboundSequence + resubscribe must recover a peer restarted at seq=0");
+		}
+	}
+
+	@Test
+	void reentrantCallsDuringSynchronousSubscribeDeliveryDoNotRecurse() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode();
+
+		var bobToAliceSlot = new CryptoIdentity(
+				DhtSignalingChannel.deriveSlotKeyPair(bob, alice.getId(), bob.getId(), alice.getId()));
+		SignalMessage offer = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 70))
+				.iceCredentials("ufragBob", "passwordBob1234567890123")
+				.certFingerprint(fillBytes(32, 71))
+				.tieBreaker(77L)
+				.build();
+		dht.stored.put(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 5, offer));
+
+		AtomicInteger delivered = new AtomicInteger();
+		List<Throwable> callbackErrors = new CopyOnWriteArrayList<>();
+		CompletableFuture<CompletableFuture<Void>> sendFutureRef = new CompletableFuture<>();
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(
+				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 10L)) {
+			AutoCloseable firstListener = ch.onMessage((from, msg) -> {
+				delivered.incrementAndGet();
+				try {
+					ch.subscribePeer(from);
+					SignalMessage answer = SignalMessage.builder(SignalType.ANSWER, msg.getSessionId())
+							.iceCredentials("ufragAlice", "passwordAlice12345678901")
+							.certFingerprint(fillBytes(32, 72))
+							.build();
+					sendFutureRef.complete(ch.send(from, answer));
+				} catch (Throwable t) {
+					callbackErrors.add(t);
+					sendFutureRef.completeExceptionally(t);
+				}
+			});
+
+			ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
+			sendFutureRef.get(5, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+			assertEquals(1, delivered.get());
+			assertTrue(callbackErrors.isEmpty(), "Reentrant calls must not fail: " + callbackErrors);
+			assertEquals(1, dht.storeCalls.get());
+			firstListener.close();
+
+			// Also verify reentrant unsubscribePeer + resetInboundSequence during synchronous delivery.
+			ch.unsubscribePeer(bob.getId());
+			dht.lastCancelled.set(false);
+			dht.stored.put(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 6, offer));
+			ch.onMessage((from, msg) -> {
+				try {
+					ch.unsubscribePeer(from);
+					ch.resetInboundSequence(from);
+				} catch (Throwable t) {
+					callbackErrors.add(t);
+				}
+			});
+			CompletableFuture<Void> resub = ch.subscribePeer(bob.getId());
+			assertTrue(resub.isCancelled());
+			assertTrue(dht.lastCancelled.get());
+			assertTrue(callbackErrors.isEmpty(), "Reentrant teardown must not fail: " + callbackErrors);
+		}
+	}
+
+	@Test
+	void unsubscribePeerCancelsInFlightSubscribeAndLateSubscription() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode();
+		CompletableFuture<Void> gate = new CompletableFuture<>();
+		dht.subscribeGate = gate;
+
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+			CompletableFuture<Void> pending = ch.subscribePeer(bob.getId());
+			assertFalse(pending.isDone());
+
+			ch.unsubscribePeer(bob.getId());
+			assertTrue(pending.isCancelled());
+			assertThrows(CancellationException.class, pending::join);
+
+			// Late DHT subscription completion must immediately cancel the obsolete Subscription.
+			gate.complete(null);
+			assertTrue(dht.lastCancelled.get());
+
+			// A subsequent subscribePeer must succeed cleanly.
+			dht.lastCancelled.set(false);
+			ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
+			assertFalse(dht.lastCancelled.get());
+			assertEquals(2, dht.subscribeCalls.get());
 		}
 	}
 
