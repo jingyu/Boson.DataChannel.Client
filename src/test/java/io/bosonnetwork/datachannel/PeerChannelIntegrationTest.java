@@ -58,6 +58,7 @@ import javax.crypto.spec.SecretKeySpec;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.datagram.DatagramSocket;
+import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -158,7 +159,7 @@ class PeerChannelIntegrationTest {
 
 		PeerChannelListener bobListener = new PeerChannelListener() {
 			@Override
-			public void onStateChanged(PeerChannel channel, ChannelState state) {
+			public void onStateChanged(PeerChannel channel, @NonNull ChannelState state) {
 				if (state == ChannelState.CONNECTED) {
 					bobChannelFuture.complete(channel);
 				}
@@ -561,7 +562,7 @@ class PeerChannelIntegrationTest {
 
 		PeerChannelListener bobListener = new PeerChannelListener() {
 			@Override
-			public void onStateChanged(PeerChannel channel, ChannelState state) {
+			public void onStateChanged(PeerChannel channel, @NonNull ChannelState state) {
 				if (state == ChannelState.CONNECTED) {
 					bobChannelFuture.complete(channel);
 				}
@@ -1190,7 +1191,7 @@ class PeerChannelIntegrationTest {
 				() -> CompletableFuture.completedFuture(List.of()),
 				new PeerChannelListener() {
 					@Override
-					public void onStateChanged(PeerChannel channel, ChannelState state) {
+					public void onStateChanged(PeerChannel channel, @NonNull ChannelState state) {
 						spuriousCallbacks.incrementAndGet();
 					}
 
@@ -1291,7 +1292,7 @@ class PeerChannelIntegrationTest {
 					.config(loopbackConfig())
 					.incomingHandler((from, offer) -> new PeerChannelListener() {
 						@Override
-						public void onStateChanged(PeerChannel channel, ChannelState state) {
+						public void onStateChanged(PeerChannel channel, @NonNull ChannelState state) {
 							if (state == ChannelState.CONNECTED) {
 								bobConnectedCount.incrementAndGet();
 							}

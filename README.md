@@ -29,7 +29,7 @@ the negotiated transport path.
 - **Reference DHT signaling adapter:** `DhtSignalingChannel` uses `Node.storeValue` and
   `Node.subscribeValue` over directional DH-derived Ed25519 slot keypairs with automatic cumulative
   candidate snapshot coalescing.
-- **Boson TURN REST integration:** `TurnCredentialFetcher` fetches fresh per-session STUN/TURN
+- **Boson TURN REST integration:** `RestIceServerProvider` fetches fresh per-session STUN/TURN
   credentials from a Boson super node's `GET /v1/credentials` endpoint using an async bearer token
   supplier (such as `directorClient::getAccessToken`) and supports `HybridTrustManager` pinning.
 - **Deterministic glare resolution & clean teardown:** Simultaneous offers between two peers
@@ -48,7 +48,7 @@ the negotiated transport path.
 | `SignalingChannel` | Pluggable signaling SPI (`send`, `onMessage`) |
 | `DhtSignalingChannel` | Reference `SignalingChannel` backed by Boson DHT encrypted mutable values and subscriptions |
 | `SignalMessage`, `SignalCandidate`, `SignalCodec` | Compact integer-keyed CBOR signaling wire DTOs and codec |
-| `IceServer`, `IceServerProvider`, `TurnCredentialFetcher` | STUN/TURN server descriptors and Boson TURN REST credential fetcher |
+| `IceServer`, `IceServerProvider`, `RestIceServerProvider` | STUN/TURN server descriptors and Boson TURN REST credential fetcher |
 | `ChannelCertificate` | Ephemeral ECDSA P-256 certificate, SHA-256 fingerprint, and Ed25519 identity binding verification |
 | `ChannelState`, `ChannelException` | Lifecycle state enum and structured error codes |
 
@@ -104,7 +104,7 @@ DhtSignalingChannel signaling = new DhtSignalingChannel(node);
 signaling.subscribePeer(remotePeerId);
 
 // Fresh per-session TURN credentials from a Boson super node
-TurnCredentialFetcher turn = TurnCredentialFetcher.builder(
+RestIceServerProvider turn = RestIceServerProvider.builder(
         vertx,
         "https://node.example.com/turn",
         directorClient::getAccessToken)
@@ -192,7 +192,7 @@ mvn -pl clients/data-channel -am verify -Dgpg.skip=true
 Surefire runs with `-Xcheck:jni` enabled and covers:
 
 - Compact CBOR signaling round-trips, binary candidate packing, and DHT 808-byte budget trimming (`SignalCodecTest`)
-- TURN REST credential fetching, bearer auth, URI parsing, and no-cache behavior (`TurnCredentialFetcherTest`)
+- TURN REST credential fetching, bearer auth, URI parsing, and no-cache behavior (`RestIceServerProviderTest`)
 - Ephemeral ECDSA P-256 certificate generation and Boson Ed25519 identity binding verification (`ChannelCertificateTest`)
 - End-to-end QUIC-over-ICE bidirectional/unidirectional streams, 2 MiB tight-window flow-control backpressure, QUIC datagrams and `DATAGRAM_TOO_LARGE`, `VERIFY_FINGERPRINT` tamper rejection, Ed25519 identity binding pass/fail, simultaneous-open glare convergence, and live relay-only TURN-UDP data transfer + `Lifetime = 0` DELETE (`PeerChannelIntegrationTest`)
 

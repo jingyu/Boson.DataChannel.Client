@@ -42,6 +42,7 @@ import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpClientOptions;
+import io.vertx.core.http.HttpClientRequest;
 import io.vertx.core.http.HttpClientResponse;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.RequestOptions;
@@ -65,8 +66,8 @@ import io.bosonnetwork.vertx.ContextualFuture;
  * {@code directorClient::getAccessToken}). Credentials are fetched fresh on every call and never
  * cached across sessions.
  */
-public final class TurnCredentialFetcher implements IceServerProvider, AutoCloseable {
-	private static final Logger log = LoggerFactory.getLogger(TurnCredentialFetcher.class);
+public final class RestIceServerProvider implements IceServerProvider, AutoCloseable {
+	private static final Logger log = LoggerFactory.getLogger(RestIceServerProvider.class);
 
 	private static final String CREDENTIALS_PATH = "/v1/credentials";
 	private static final long REQUEST_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(15);
@@ -82,7 +83,7 @@ public final class TurnCredentialFetcher implements IceServerProvider, AutoClose
 	private final Supplier<CompletableFuture<String>> accessTokenSupplier;
 	private volatile boolean closed;
 
-	private TurnCredentialFetcher(Builder builder) {
+	private RestIceServerProvider(Builder builder) {
 		this.vertx = builder.vertx;
 		this.accessTokenSupplier = builder.accessTokenSupplier;
 
@@ -98,8 +99,8 @@ public final class TurnCredentialFetcher implements IceServerProvider, AutoClose
 		}
 
 		boolean ssl = "https".equals(protocol);
-		this.host = url.getHost();
-		if (this.host == null || this.host.isEmpty()) {
+		this.host = Objects.requireNonNull(url.getHost());
+		if (this.host.isEmpty()) {
 			throw new IllegalArgumentException("TURN service URL must specify a non-empty host: " + builder.turnServiceUrl);
 		}
 		this.port = url.getPort() > 0 ? url.getPort() : url.getDefaultPort();
@@ -128,7 +129,7 @@ public final class TurnCredentialFetcher implements IceServerProvider, AutoClose
 	}
 
 	/**
-	 * Starts building a {@link TurnCredentialFetcher}.
+	 * Starts building a {@link RestIceServerProvider}.
 	 *
 	 * @param vertx               Vert.x instance
 	 * @param turnServiceUrl      base URL of the Boson TURN credential service (e.g. {@code https://node.example/turn})
@@ -144,7 +145,7 @@ public final class TurnCredentialFetcher implements IceServerProvider, AutoClose
 	public CompletableFuture<List<IceServer>> getIceServers() {
 		if (closed) {
 			return CompletableFuture.failedFuture(
-					new ChannelException(ChannelException.ErrorCode.CLOSED, "TurnCredentialFetcher is closed"));
+					new ChannelException(ChannelException.ErrorCode.CLOSED, "RestIceServerProvider is closed"));
 		}
 
 		CompletableFuture<String> tokenFuture;
@@ -177,7 +178,7 @@ public final class TurnCredentialFetcher implements IceServerProvider, AutoClose
 	private CompletableFuture<List<IceServer>> fetchWithToken(String accessToken) {
 		if (closed) {
 			return CompletableFuture.failedFuture(
-					new ChannelException(ChannelException.ErrorCode.CLOSED, "TurnCredentialFetcher is closed"));
+					new ChannelException(ChannelException.ErrorCode.CLOSED, "RestIceServerProvider is closed"));
 		}
 
 		RequestOptions request = new RequestOptions()
@@ -192,8 +193,8 @@ public final class TurnCredentialFetcher implements IceServerProvider, AutoClose
 
 		Future<List<IceServer>> fut = ContextualFuture.callOnVertxThread(vertx, () ->
 				httpClient.request(request)
-						.compose(req -> req.send())
-						.compose(TurnCredentialFetcher::readAndParseResponse))
+						.compose(HttpClientRequest::send)
+						.compose(RestIceServerProvider::readAndParseResponse))
 				.recover(err -> {
 					if (err instanceof ChannelException) {
 						return Future.failedFuture(err);
@@ -268,10 +269,9 @@ public final class TurnCredentialFetcher implements IceServerProvider, AutoClose
 			List<IceServer> servers = new ArrayList<>(uris.size());
 			for (int i = 0; i < uris.size(); i++) {
 				Object item = uris.getValue(i);
-				if (!(item instanceof String)) {
+				if (!(item instanceof String uri)) {
 					continue;
 				}
-				String uri = (String) item;
 				try {
 					servers.add(IceServer.parseUri(uri, username, password));
 				} catch (IllegalArgumentException e) {
@@ -303,7 +303,7 @@ public final class TurnCredentialFetcher implements IceServerProvider, AutoClose
 		httpClient.close();
 	}
 
-	/** Builder for {@link TurnCredentialFetcher}. */
+	/** Builder for {@link RestIceServerProvider}. */
 	public static final class Builder {
 		private final Vertx vertx;
 		private final String turnServiceUrl;
@@ -343,12 +343,12 @@ public final class TurnCredentialFetcher implements IceServerProvider, AutoClose
 		}
 
 		/**
-		 * Builds the {@link TurnCredentialFetcher}.
+		 * Builds the {@link RestIceServerProvider}.
 		 *
 		 * @return a new fetcher instance
 		 */
-		public TurnCredentialFetcher build() {
-			return new TurnCredentialFetcher(this);
+		public RestIceServerProvider build() {
+			return new RestIceServerProvider(this);
 		}
 	}
 }

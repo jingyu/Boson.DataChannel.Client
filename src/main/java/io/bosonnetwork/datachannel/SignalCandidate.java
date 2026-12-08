@@ -223,18 +223,17 @@ public final class SignalCandidate {
 
 	@Override
 	public boolean equals(Object other) {
-		if (this == other) {
+		if (this == other)
 			return true;
-		}
-		if (!(other instanceof SignalCandidate)) {
-			return false;
-		}
-		SignalCandidate that = (SignalCandidate) other;
-		return componentId == that.componentId
-				&& type == that.type
-				&& transport == that.transport
-				&& priority == that.priority
-				&& address.equals(that.address);
+
+		if (other instanceof SignalCandidate that)
+			return componentId == that.componentId
+					&& type == that.type
+					&& transport == that.transport
+					&& priority == that.priority
+					&& address.equals(that.address);
+
+		return false;
 	}
 
 	@Override

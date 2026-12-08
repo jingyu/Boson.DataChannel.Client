@@ -2037,8 +2037,8 @@ public final class PeerChannel implements AutoCloseable {
 		pendingNetClients.clear();
 
 		Throwable cause = terminalCause;
-		ChannelException streamCloseErr = cause instanceof ChannelException
-				? (ChannelException) cause
+		ChannelException streamCloseErr = cause instanceof ChannelException ce
+				? ce
 				: new ChannelException(ChannelException.ErrorCode.CLOSED, "Channel closed", cause);
 		List<PeerStream> remainingStreams = new ArrayList<>(streams.values());
 		streams.clear();
@@ -2233,14 +2233,13 @@ public final class PeerChannel implements AutoCloseable {
 
 		@Override
 		public boolean equals(Object other) {
-			if (this == other) {
+			if (this == other)
 				return true;
-			}
-			if (!(other instanceof SocketTuple)) {
-				return false;
-			}
-			SocketTuple that = (SocketTuple) other;
-			return local.equals(that.local) && remote.equals(that.remote);
+
+			if (other instanceof SocketTuple that)
+				return local.equals(that.local) && remote.equals(that.remote);
+
+			return false;
 		}
 
 		@Override

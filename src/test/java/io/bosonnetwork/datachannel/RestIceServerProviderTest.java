@@ -51,7 +51,7 @@ import io.bosonnetwork.Id;
 import io.bosonnetwork.crypto.Signature;
 import io.bosonnetwork.ice.TransportType;
 
-class TurnCredentialFetcherTest {
+class RestIceServerProviderTest {
 	private Vertx vertx;
 	private HttpServer server;
 
@@ -96,7 +96,7 @@ class TurnCredentialFetcherTest {
 
 		String url = "http://127.0.0.1:" + server.actualPort() + "/turn";
 		AtomicInteger tokenCounter = new AtomicInteger();
-		try (TurnCredentialFetcher fetcher = TurnCredentialFetcher.builder(
+		try (RestIceServerProvider fetcher = RestIceServerProvider.builder(
 				vertx, url, () -> CompletableFuture.completedFuture("tok-" + tokenCounter.incrementAndGet()))
 				.build()) {
 
@@ -137,7 +137,7 @@ class TurnCredentialFetcherTest {
 		}).listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
 
 		String url = "http://127.0.0.1:" + server.actualPort();
-		try (TurnCredentialFetcher fetcher = TurnCredentialFetcher.builder(vertx, url, () -> token).build()) {
+		try (RestIceServerProvider fetcher = RestIceServerProvider.builder(vertx, url, () -> token).build()) {
 			CompletableFuture<List<IceServer>> result = fetcher.getIceServers();
 			assertTrue(result.cancel(false));
 			token.complete("test-token");
@@ -152,7 +152,7 @@ class TurnCredentialFetcherTest {
 		).listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
 
 		String url = "http://127.0.0.1:" + server.actualPort();
-		TurnCredentialFetcher fetcher = TurnCredentialFetcher.builder(
+		RestIceServerProvider fetcher = RestIceServerProvider.builder(
 				vertx, url, () -> CompletableFuture.completedFuture("bad-token")).build();
 
 		CompletionException ex = assertThrows(CompletionException.class,
@@ -166,9 +166,9 @@ class TurnCredentialFetcherTest {
 		assertTrue(closedEx.getCause() instanceof ChannelException);
 		assertEquals(ChannelException.ErrorCode.CLOSED, ((ChannelException) closedEx.getCause()).getCode());
 
-		try (TurnCredentialFetcher failedTokenFetcher = TurnCredentialFetcher.builder(
+		try (RestIceServerProvider failedTokenFetcher = RestIceServerProvider.builder(
 				vertx, url, () -> CompletableFuture.failedFuture(new IllegalStateException("token boom"))).build();
-			 TurnCredentialFetcher emptyTokenFetcher = TurnCredentialFetcher.builder(
+			 RestIceServerProvider emptyTokenFetcher = RestIceServerProvider.builder(
 					 vertx, url, () -> CompletableFuture.completedFuture("")).build()) {
 			CompletionException failedTokenEx = assertThrows(CompletionException.class,
 					() -> failedTokenFetcher.getIceServers().join());
@@ -186,7 +186,7 @@ class TurnCredentialFetcherTest {
 
 	@Test
 	void validatesHostTruncatesErrorTextAndCapsResponseSize() throws Exception {
-		assertThrows(IllegalArgumentException.class, () -> TurnCredentialFetcher.builder(
+		assertThrows(IllegalArgumentException.class, () -> RestIceServerProvider.builder(
 				vertx, "https:///turn", () -> CompletableFuture.completedFuture("tok")).build());
 
 		String longErr = "E".repeat(1000);
@@ -203,13 +203,13 @@ class TurnCredentialFetcherTest {
 			}
 		}).listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
 
-		try (TurnCredentialFetcher errFetcher = TurnCredentialFetcher.builder(
+		try (RestIceServerProvider errFetcher = RestIceServerProvider.builder(
 				vertx, "http://127.0.0.1:" + server.actualPort() + "/err",
 				() -> CompletableFuture.completedFuture("tok")).build();
-			 TurnCredentialFetcher hugeFetcher = TurnCredentialFetcher.builder(
+			 RestIceServerProvider hugeFetcher = RestIceServerProvider.builder(
 				vertx, "http://127.0.0.1:" + server.actualPort() + "/huge",
 				() -> CompletableFuture.completedFuture("tok")).build();
-			 TurnCredentialFetcher chunkedFetcher = TurnCredentialFetcher.builder(
+			 RestIceServerProvider chunkedFetcher = RestIceServerProvider.builder(
 				vertx, "http://127.0.0.1:" + server.actualPort() + "/chunked",
 				() -> CompletableFuture.completedFuture("tok")).build()) {
 
@@ -253,7 +253,7 @@ class TurnCredentialFetcherTest {
 
 		// Connect via resolveToAddress to 127.0.0.1 while keeping synthetic hostname in the URL.
 		String url = "https://turn.boson.invalid:" + server.actualPort();
-		try (TurnCredentialFetcher fetcher = TurnCredentialFetcher.builder(
+		try (RestIceServerProvider fetcher = RestIceServerProvider.builder(
 				vertx, url, () -> CompletableFuture.completedFuture("tok-https"))
 				.nodeId(nodeId)
 				.resolveToAddress(new InetSocketAddress("127.0.0.1", server.actualPort()))
@@ -264,7 +264,7 @@ class TurnCredentialFetcherTest {
 		}
 
 		// Wrong nodeId must be rejected by HybridTrustManager.
-		try (TurnCredentialFetcher wrongFetcher = TurnCredentialFetcher.builder(
+		try (RestIceServerProvider wrongFetcher = RestIceServerProvider.builder(
 				vertx, url, () -> CompletableFuture.completedFuture("tok-https"))
 				.nodeId(Id.random())
 				.resolveToAddress(new InetSocketAddress("127.0.0.1", server.actualPort()))

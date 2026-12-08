@@ -32,7 +32,7 @@ import java.util.concurrent.CompletableFuture;
  * Asynchronous supplier of STUN and TURN servers for a single {@link PeerChannel} session.
  *
  * <p>Invoked once per session before ICE candidate gathering starts. Implementations backed by
- * Boson TURN REST credentials (see {@link TurnCredentialFetcher}) must fetch fresh credentials per
+ * Boson TURN REST credentials (see {@link RestIceServerProvider}) must fetch fresh credentials per
  * call rather than caching across sessions.
  */
 @FunctionalInterface

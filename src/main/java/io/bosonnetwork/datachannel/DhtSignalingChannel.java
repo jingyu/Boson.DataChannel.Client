@@ -411,8 +411,8 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 						});
 			} catch (ChannelException | RuntimeException | Error e) {
 				fail(e);
-				if (e instanceof Error) {
-					throw (Error) e;
+				if (e instanceof Error ee) {
+					throw ee;
 				}
 			}
 		}

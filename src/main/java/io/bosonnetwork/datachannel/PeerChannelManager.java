@@ -984,13 +984,13 @@ public final class PeerChannelManager implements AutoCloseable {
 
 		@Override
 		public boolean equals(Object other) {
-			if (this == other) {
+			if (this == other)
 				return true;
-			}
-			if (!(other instanceof SessionKey)) {
-				return false;
-			}
-			return Arrays.equals(bytes, ((SessionKey) other).bytes);
+
+			if (other instanceof SessionKey that)
+				return Arrays.equals(bytes, that.bytes);
+
+			return false;
 		}
 
 		@Override

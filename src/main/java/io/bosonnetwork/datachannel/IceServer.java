@@ -45,7 +45,7 @@ public final class IceServer {
 
 	private IceServer(String host, int port, TransportType transport, boolean turn,
 			@Nullable String username, @Nullable String password) {
-		if (host == null || host.isEmpty()) {
+		if (Objects.requireNonNull(host, "host").isEmpty()) {
 			throw new IllegalArgumentException("host must be non-empty");
 		}
 		if (port <= 0 || port > 65535) {
@@ -253,19 +253,18 @@ public final class IceServer {
 
 	@Override
 	public boolean equals(Object other) {
-		if (this == other) {
+		if (this == other)
 			return true;
-		}
-		if (!(other instanceof IceServer)) {
-			return false;
-		}
-		IceServer that = (IceServer) other;
-		return port == that.port
-				&& turn == that.turn
-				&& host.equals(that.host)
-				&& transport == that.transport
-				&& Objects.equals(username, that.username)
-				&& Objects.equals(password, that.password);
+
+		if (other instanceof IceServer that)
+			return port == that.port
+					&& turn == that.turn
+					&& host.equals(that.host)
+					&& transport == that.transport
+					&& Objects.equals(username, that.username)
+					&& Objects.equals(password, that.password);
+
+		return false;
 	}
 
 	@Override

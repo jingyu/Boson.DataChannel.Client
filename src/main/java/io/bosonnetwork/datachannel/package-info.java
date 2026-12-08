@@ -34,7 +34,7 @@
  *       {@link io.bosonnetwork.datachannel.DhtSignalingChannel} -- pluggable signaling SPI and
  *       DHT-subscription reference adapter using compact CBOR messages.</li>
  *   <li>{@link io.bosonnetwork.datachannel.IceServerProvider} and
- *       {@link io.bosonnetwork.datachannel.TurnCredentialFetcher} -- STUN/TURN server discovery via
+ *       {@link io.bosonnetwork.datachannel.RestIceServerProvider} -- STUN/TURN server discovery via
  *       the super node's TURN REST credential endpoint.</li>
  * </ul>
  */
