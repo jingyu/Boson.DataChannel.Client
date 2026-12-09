@@ -22,15 +22,9 @@
 
 package io.bosonnetwork.datachannel;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -42,6 +36,13 @@ import io.bosonnetwork.crypto.CryptoIdentity;
 import io.bosonnetwork.ice.Candidate;
 import io.bosonnetwork.ice.CandidateType;
 import io.bosonnetwork.ice.TransportType;
+import io.bosonnetwork.utils.StringUtils;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SignalCodecTest {
 	private static byte[] fillBytes(int len, int seed) {
@@ -54,7 +55,7 @@ class SignalCodecTest {
 
 	@Test
 	void offerRoundTripAndCompactSize() throws Exception {
-		byte[] sessionId = fillBytes(16, 1);
+		String sessionId = StringUtils.random(16);
 		byte[] fp = fillBytes(32, 7);
 
 		List<SignalCandidate> cands = List.of(
@@ -91,7 +92,7 @@ class SignalCodecTest {
 
 	@Test
 	void answerCandidatesAndCloseRoundTrip() throws Exception {
-		byte[] sessionId = fillBytes(16, 11);
+		String sessionId = StringUtils.random(16);
 		byte[] fp = fillBytes(32, 22);
 
 		SignalMessage answer = SignalMessage.builder(SignalType.ANSWER, sessionId)
@@ -159,7 +160,7 @@ class SignalCodecTest {
 
 	@Test
 	void dhtPayloadBudgetTrimsExcessCandidatesWithoutDroppingHeaders() throws Exception {
-		byte[] sessionId = fillBytes(16, 3);
+		String sessionId = StringUtils.random(16);
 		byte[] fp = fillBytes(32, 9);
 		List<SignalCandidate> many = new ArrayList<>();
 		for (int i = 0; i < 60; i++) {
@@ -190,7 +191,7 @@ class SignalCodecTest {
 
 	@Test
 	void tieBreakerRejectsNegativeOutboundAndDecodesFullUnsigned64BitFromRust() throws Exception {
-		byte[] sessionId = fillBytes(16, 31);
+		String sessionId = StringUtils.random(16);
 		byte[] fp = fillBytes(32, 32);
 		SignalMessage negativeTie = SignalMessage.builder(SignalType.OFFER, sessionId)
 				.iceCredentials("ufrag1234", "password1234567890123456")
@@ -207,8 +208,8 @@ class SignalCodecTest {
 		raw.write(0xA7); // map(7)
 		raw.write(0x00); raw.write(0x01); // 0: 1 (version)
 		raw.write(0x01); raw.write(0x01); // 1: 1 (OFFER)
-		raw.write(0x02); raw.write(0x50); // 2: bytes(16)
-		raw.writeBytes(sessionId);
+		raw.write(0x02); raw.write(0x60 + sessionId.length()); // 2: text(?)
+		raw.writeBytes(sessionId.getBytes(StandardCharsets.UTF_8));
 		raw.write(0x03); raw.write(0x60 + ufrag.length); // 3: text(9)
 		raw.writeBytes(ufrag);
 		raw.write(0x04); raw.write(0x78); raw.write(pwd.length); // 4: text(24)
@@ -227,8 +228,8 @@ class SignalCodecTest {
 		negRaw.write(0xA7);
 		negRaw.write(0x00); negRaw.write(0x01);
 		negRaw.write(0x01); negRaw.write(0x01);
-		negRaw.write(0x02); negRaw.write(0x50);
-		negRaw.writeBytes(sessionId);
+		negRaw.write(0x02); negRaw.write(0x60 + sessionId.length());
+		negRaw.writeBytes(sessionId.getBytes(StandardCharsets.UTF_8));
 		negRaw.write(0x03); negRaw.write(0x60 + ufrag.length);
 		negRaw.writeBytes(ufrag);
 		negRaw.write(0x04); negRaw.write(0x78); negRaw.write(pwd.length);
@@ -259,7 +260,7 @@ class SignalCodecTest {
 
 	@Test
 	void createdAtRoundTripsAndRejectsNegative() throws Exception {
-		byte[] sessionId = fillBytes(16, 40);
+		String sessionId = StringUtils.random(16);
 		byte[] fp = fillBytes(32, 41);
 		long ts = 1_760_000_123L;
 
@@ -283,5 +284,8 @@ class SignalCodecTest {
 
 		assertThrows(IllegalArgumentException.class, () -> SignalMessage.builder(SignalType.CLOSE, sessionId)
 				.createdAt(-1L));
+		assertThrows(IllegalArgumentException.class, () -> SignalMessage.builder(SignalType.CLOSE, "short7"));
+		assertThrows(IllegalArgumentException.class, () -> SignalMessage.builder(
+				SignalType.CLOSE, "a".repeat(SignalMessage.MAX_SESSION_ID_LENGTH + 1)));
 	}
 }

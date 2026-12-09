@@ -22,14 +22,6 @@
 
 package io.bosonnetwork.datachannel;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
 import java.math.BigInteger;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -54,6 +46,14 @@ import io.bosonnetwork.crypto.CertUtil;
 import io.bosonnetwork.crypto.Signature;
 import io.bosonnetwork.utils.Base58;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 class ChannelCertificateTest {
 	@Test
 	void generatesCompactSelfSignedEcdsaCertificateWithSha256Fingerprint() throws Exception {
@@ -76,7 +76,7 @@ class ChannelCertificateTest {
 
 		ChannelException wrongPeer = assertThrows(ChannelException.class,
 				() -> ChannelCertificate.verifyPeerIdentityBinding(boundCert.getCertDer(), bobId));
-		assertTrue(wrongPeer instanceof BosonException);
+        assertInstanceOf(BosonException.class, wrongPeer);
 		assertFalse(RuntimeException.class.isAssignableFrom(ChannelException.class));
 		assertEquals(ChannelException.ErrorCode.AUTH_FAILED, wrongPeer.getCode());
 

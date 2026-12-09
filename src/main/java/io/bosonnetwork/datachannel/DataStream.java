@@ -30,7 +30,7 @@ import java.util.concurrent.CompletableFuture;
 import org.jspecify.annotations.Nullable;
 
 /**
- * A single QUIC bidirectional or unidirectional stream multiplexed over a {@link PeerChannel}.
+ * A single QUIC bidirectional or unidirectional stream multiplexed over a {@link DataChannel}.
  *
  * <p>Reads and writes return {@link CompletableFuture}s and participate in end-to-end QUIC flow
  * control:
@@ -42,10 +42,10 @@ import org.jspecify.annotations.Nullable;
  *       high watermark is reached.</li>
  * </ul>
  */
-public final class PeerStream {
+public final class DataStream {
 	private static final byte[] EMPTY = new byte[0];
 
-	private final PeerChannel channel;
+	private final DataChannel channel;
 	private final long id;
 	private final boolean bidirectional;
 	private final boolean localInitiated;
@@ -62,7 +62,7 @@ public final class PeerStream {
 	@Nullable Throwable readError;
 	@Nullable Throwable writeError;
 
-	PeerStream(PeerChannel channel, long id, boolean bidirectional, boolean localInitiated) {
+	DataStream(DataChannel channel, long id, boolean bidirectional, boolean localInitiated) {
 		this.channel = channel;
 		this.id = id;
 		this.bidirectional = bidirectional;
@@ -95,8 +95,8 @@ public final class PeerStream {
 		return bidirectional || !localInitiated;
 	}
 
-	/** @return the owning {@link PeerChannel} */
-	public PeerChannel getChannel() {
+	/** @return the owning {@link DataChannel} */
+	public DataChannel getChannel() {
 		return channel;
 	}
 
@@ -240,7 +240,7 @@ public final class PeerStream {
 
 	@Override
 	public String toString() {
-		return "PeerStream[id=" + id + ", bidi=" + bidirectional + ", local=" + localInitiated + "]";
+		return "DataStream[id=" + id + ", bidi=" + bidirectional + ", local=" + localInitiated + "]";
 	}
 
 	static final class PendingWrite {

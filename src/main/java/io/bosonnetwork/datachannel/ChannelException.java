@@ -27,7 +27,7 @@ import org.jspecify.annotations.Nullable;
 import io.bosonnetwork.BosonException;
 
 /**
- * Checked exception raised when a {@link PeerChannel}, {@link PeerStream}, signaling exchange,
+ * Checked exception raised when a {@link DataChannel}, {@link DataStream}, signaling exchange,
  * certificate operation, or TURN credential fetch fails.
  */
 public class ChannelException extends BosonException {

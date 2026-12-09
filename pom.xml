@@ -130,6 +130,11 @@
             <artifactId>junit-jupiter</artifactId>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>io.vertx</groupId>
+            <artifactId>vertx-auth-common</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

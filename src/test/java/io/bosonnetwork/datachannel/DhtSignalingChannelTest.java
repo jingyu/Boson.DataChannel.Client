@@ -46,6 +46,7 @@ import io.bosonnetwork.crypto.CryptoException;
 import io.bosonnetwork.crypto.CryptoIdentity;
 import io.bosonnetwork.ice.CandidateType;
 import io.bosonnetwork.ice.TransportType;
+import io.bosonnetwork.utils.StringUtils;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -67,7 +68,7 @@ class DhtSignalingChannelTest {
 		// Pre-populate Alice -> Bob slot with sequence number 7 as if from a previous process run.
 		var aliceToBobSlot = new CryptoIdentity(
 				DhtSignalingChannel.deriveSlotKeyPair(alice, bob.getId(), alice.getId(), bob.getId()));
-		byte[] prevSession = fillBytes(16, 1);
+		String prevSession = StringUtils.random(16);
 		SignalMessage prevClose = SignalMessage.builder(SignalType.CLOSE, prevSession).reasonCode(0).build();
 		Value prior = Value.encryptedBuilder()
 				.identity(aliceToBobSlot)
@@ -77,7 +78,7 @@ class DhtSignalingChannelTest {
 				.build();
 		dht.stored.put(prior.getId(), prior);
 
-		byte[] sessionId = fillBytes(16, 2);
+		String sessionId = StringUtils.random(16);
 		byte[] fp = fillBytes(32, 3);
 		SignalCandidate hostCand = new SignalCandidate(1, CandidateType.HOST, TransportType.UDP, 2130706431L,
 				new InetSocketAddress(InetAddress.getByName("192.0.2.10"), 5000));
@@ -143,7 +144,7 @@ class DhtSignalingChannelTest {
 			CompletableFuture<Void> sub2 = ch.subscribePeer(bob.getId());
 			assertEquals(1, dht.subscribeCalls.get());
 
-			SignalMessage offer = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 4))
+			SignalMessage offer = SignalMessage.builder(SignalType.OFFER, StringUtils.random(16))
 					.iceCredentials("ufragA", "passwordAAAAAAAAAAAAAAAA")
 					.certFingerprint(fillBytes(32, 5))
 					.tieBreaker(99L)
@@ -181,9 +182,9 @@ class DhtSignalingChannelTest {
 		});
 		ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
 
-		SignalMessage m5 = SignalMessage.builder(SignalType.CLOSE, fillBytes(16, 10)).reasonCode(5).build();
-		SignalMessage m3 = SignalMessage.builder(SignalType.CLOSE, fillBytes(16, 11)).reasonCode(3).build();
-		SignalMessage m6 = SignalMessage.builder(SignalType.CLOSE, fillBytes(16, 12)).reasonCode(6).build();
+		SignalMessage m5 = SignalMessage.builder(SignalType.CLOSE, StringUtils.random(16)).reasonCode(5).build();
+		SignalMessage m3 = SignalMessage.builder(SignalType.CLOSE, StringUtils.random(16)).reasonCode(3).build();
+		SignalMessage m6 = SignalMessage.builder(SignalType.CLOSE, StringUtils.random(16)).reasonCode(6).build();
 
 		dht.deliverRaw(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 5, m5));
 		dht.deliverRaw(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 5, m5)); // duplicate
@@ -200,7 +201,7 @@ class DhtSignalingChannelTest {
 
 		CompletionException ex = assertThrows(CompletionException.class,
 				() -> ch.send(bob.getId(), m6).join());
-		assertTrue(ex.getCause() instanceof ChannelException);
+        assertInstanceOf(ChannelException.class, ex.getCause());
 		assertEquals(ChannelException.ErrorCode.CLOSED, ((ChannelException) ex.getCause()).getCode());
 	}
 
@@ -227,7 +228,7 @@ class DhtSignalingChannelTest {
 
 	@Test
 	void budgetTrimmingPreservesTurnRelayedAndSrflxCandidatesOverExcessHosts() throws Exception {
-		byte[] sessionId = fillBytes(16, 20);
+		String sessionId = StringUtils.random(16);
 		byte[] fp = fillBytes(32, 21);
 
 		List<SignalCandidate> candidates = new ArrayList<>();
@@ -267,26 +268,26 @@ class DhtSignalingChannelTest {
 
 		try (DhtSignalingChannel ch = new DhtSignalingChannel(
 				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
-			SignalMessage offer = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 30))
+			SignalMessage offer = SignalMessage.builder(SignalType.OFFER, StringUtils.random(16))
 					.iceCredentials("ufragA", "passwordAAAAAAAAAAAAAAAA")
 					.certFingerprint(fillBytes(32, 31))
 					.tieBreaker(42L)
 					.build();
 			CompletionException ex = assertThrows(CompletionException.class,
 					() -> ch.send(bob.getId(), offer).join());
-			assertTrue(ex.getCause() instanceof ChannelException);
+            assertInstanceOf(ChannelException.class, ex.getCause());
 			assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR,
 					((ChannelException) ex.getCause()).getCode());
 
 			// Encoding failures inside send() must also surface as a failed future, not a synchronous throw.
-			SignalMessage invalidOffer = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 32))
+			SignalMessage invalidOffer = SignalMessage.builder(SignalType.OFFER, StringUtils.random(16))
 					.iceCredentials("ufragA", "passwordAAAAAAAAAAAAAAAA")
 					.certFingerprint(fillBytes(32, 33))
 					.tieBreaker(-1L)
 					.build();
 			CompletableFuture<Void> encodeFailed = ch.send(bob.getId(), invalidOffer);
 			CompletionException encodeEx = assertThrows(CompletionException.class, encodeFailed::join);
-			assertTrue(encodeEx.getCause() instanceof ChannelException);
+            assertInstanceOf(ChannelException.class, encodeEx.getCause());
 			assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR,
 					((ChannelException) encodeEx.getCause()).getCode());
 		}
@@ -297,16 +298,16 @@ class DhtSignalingChannelTest {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
 		FakeDhtNode dht = new FakeDhtNode();
-		SignalMessage close = SignalMessage.builder(SignalType.CLOSE, fillBytes(16, 34)).build();
+		SignalMessage close = SignalMessage.builder(SignalType.CLOSE, StringUtils.random(16)).build();
 
 		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
 			alice.destroy();
 			CompletableFuture<Void> result = ch.send(bob.getId(), close);
 			CompletionException failure = assertThrows(CompletionException.class, result::join);
-			assertTrue(failure.getCause() instanceof ChannelException);
+            assertInstanceOf(ChannelException.class, failure.getCause());
 			ChannelException cause = (ChannelException) failure.getCause();
 			assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR, cause.getCode());
-			assertTrue(cause.getCause() instanceof IllegalStateException);
+            assertInstanceOf(IllegalStateException.class, cause.getCause());
 			assertEquals(0, dht.storeCalls.get());
 		}
 	}
@@ -322,7 +323,7 @@ class DhtSignalingChannelTest {
 				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
 			CompletionException ex = assertThrows(CompletionException.class,
 					() -> ch.subscribePeer(bob.getId()).join());
-			assertTrue(ex.getCause() instanceof IllegalStateException);
+            assertInstanceOf(IllegalStateException.class, ex.getCause());
 
 			// Subsequent retry must invoke node.subscribeValue again instead of returning a wedged future.
 			dht.subscribeFailure = null;
@@ -386,8 +387,8 @@ class DhtSignalingChannelTest {
 
 		var aliceToBobSlot = new CryptoIdentity(
 				DhtSignalingChannel.deriveSlotKeyPair(alice, bob.getId(), alice.getId(), bob.getId()));
-		byte[] session1 = fillBytes(16, 40);
-		byte[] session2 = fillBytes(16, 41);
+		String session1 = StringUtils.random(16);
+		String session2 = StringUtils.random(16);
 		byte[] fp = fillBytes(32, 42);
 
 		try (DhtSignalingChannel ch = new DhtSignalingChannel(
@@ -426,7 +427,7 @@ class DhtSignalingChannelTest {
 			Value stored = dht.stored.get(aliceToBobSlot.getId());
 			SignalMessage decoded = SignalCodec.decode(stored.decryptData(bob));
 			assertEquals(SignalType.OFFER, decoded.getType());
-			assertArrayEquals(session2, decoded.getSessionId());
+			assertEquals(session2, decoded.getSessionId());
 			assertEquals(1_700_000_010L, decoded.getCreatedAt());
 			assertEquals(1, decoded.getCandidates().size());
 		}
@@ -440,7 +441,7 @@ class DhtSignalingChannelTest {
 
 		var bobToAliceSlot = new CryptoIdentity(
 				DhtSignalingChannel.deriveSlotKeyPair(bob, alice.getId(), bob.getId(), alice.getId()));
-		SignalMessage offer = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 50))
+		SignalMessage offer = SignalMessage.builder(SignalType.OFFER, StringUtils.random(16))
 				.iceCredentials("ufragB", "passwordBBBBBBBBBBBBBBBB")
 				.certFingerprint(fillBytes(32, 51))
 				.tieBreaker(77L)
@@ -487,7 +488,7 @@ class DhtSignalingChannelTest {
 		var dht = new FakeDhtNode();
 		var bobToAliceSlot = new CryptoIdentity(
 				DhtSignalingChannel.deriveSlotKeyPair(bob, alice.getId(), bob.getId(), alice.getId()));
-		var message = SignalMessage.builder(SignalType.CLOSE, fillBytes(16, 55)).build();
+		var message = SignalMessage.builder(SignalType.CLOSE, StringUtils.random(16)).build();
 		var value = encryptedValue(bobToAliceSlot, alice.getId(), 7, message);
 		var received = new AtomicInteger();
 
@@ -528,7 +529,7 @@ class DhtSignalingChannelTest {
 
 			// First generation: Alice publishes at epoch floor t1 (seq=100) and Bob receives it.
 			try (DhtSignalingChannel aliceRun1 = new DhtSignalingChannel(dht.asNode(), alice, () -> t1)) {
-				SignalMessage offer1 = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 60))
+				SignalMessage offer1 = SignalMessage.builder(SignalType.OFFER, StringUtils.random(16))
 						.iceCredentials("ufrag1", "password1111111111111111")
 						.certFingerprint(fillBytes(32, 61))
 						.tieBreaker(10L)
@@ -549,7 +550,7 @@ class DhtSignalingChannelTest {
 
 			// Alice restarts later at t2; epoch floor (5000) exceeds Bob's watermark (100).
 			try (DhtSignalingChannel aliceRun2 = new DhtSignalingChannel(dht.asNode(), alice, () -> t2)) {
-				SignalMessage offer2 = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 62))
+				SignalMessage offer2 = SignalMessage.builder(SignalType.OFFER, StringUtils.random(16))
 						.iceCredentials("ufrag2", "password2222222222222222")
 						.certFingerprint(fillBytes(32, 63))
 						.tieBreaker(20L)
@@ -565,7 +566,7 @@ class DhtSignalingChannelTest {
 
 			// A non-epoch peer restarting at seq=0 is filtered by Node.subscribeValue's monotonic watermark
 			// until the receiver explicitly resets and resubscribes from -1.
-			SignalMessage offer3 = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 64))
+			SignalMessage offer3 = SignalMessage.builder(SignalType.OFFER, StringUtils.random(16))
 					.iceCredentials("ufrag3", "password3333333333333333")
 					.certFingerprint(fillBytes(32, 65))
 					.tieBreaker(30L)
@@ -594,7 +595,7 @@ class DhtSignalingChannelTest {
 
 		var bobToAliceSlot = new CryptoIdentity(
 				DhtSignalingChannel.deriveSlotKeyPair(bob, alice.getId(), bob.getId(), alice.getId()));
-		SignalMessage offer = SignalMessage.builder(SignalType.OFFER, fillBytes(16, 70))
+		SignalMessage offer = SignalMessage.builder(SignalType.OFFER, StringUtils.random(16))
 				.iceCredentials("ufragBob", "passwordBob1234567890123")
 				.certFingerprint(fillBytes(32, 71))
 				.tieBreaker(77L)
@@ -735,7 +736,7 @@ class DhtSignalingChannelTest {
 										wm.set(existing.getSequenceNumber());
 										listener.onUpdate(existing);
 									}
-									Subscription sub = new Subscription() {
+									return new Subscription() {
 										private volatile boolean cancelled;
 
 										@Override
@@ -762,7 +763,6 @@ class DhtSignalingChannelTest {
 											return CompletableFuture.completedFuture(null);
 										}
 									};
-									return sub;
 								});
 							}
 							default:

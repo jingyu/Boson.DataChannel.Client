@@ -41,7 +41,7 @@ import com.fasterxml.jackson.dataformat.cbor.CBORParser;
  * <ul>
  *   <li>{@code 0}: version ({@code int})</li>
  *   <li>{@code 1}: type ({@code int}, {@link SignalType#wireCode()})</li>
- *   <li>{@code 2}: sessionId ({@code byte[16]})</li>
+ *   <li>{@code 2}: sessionId ({@code String}, {@value SignalMessage#MIN_SESSION_ID_LENGTH}..{@value SignalMessage#MAX_SESSION_ID_LENGTH} characters)</li>
  *   <li>{@code 3}: iceUfrag ({@code String}, optional)</li>
  *   <li>{@code 4}: icePassword ({@code String}, optional)</li>
  *   <li>{@code 5}: certFingerprint ({@code byte[32]}, optional)</li>
@@ -126,7 +126,7 @@ public final class SignalCodec {
 				gen.writeNumber(message.getType().wireCode());
 
 				gen.writeFieldId(KEY_SESSION_ID);
-				gen.writeBinary(message.getSessionId());
+				gen.writeString(message.getSessionId());
 
 				String ufrag = message.getIceUfrag();
 				if (ufrag != null) {
@@ -215,7 +215,7 @@ public final class SignalCodec {
 
 			int version = 0;
 			SignalType type = null;
-			byte[] sessionId = null;
+			String sessionId = null;
 			String ufrag = null;
 			String password = null;
 			byte[] fingerprint = null;
@@ -251,8 +251,8 @@ public final class SignalCodec {
 						type = SignalType.fromWireCode(parser.getIntValue());
 					}
 					case KEY_SESSION_ID -> {
-						expectToken(val, JsonToken.VALUE_EMBEDDED_OBJECT, "sessionId");
-						sessionId = parser.getBinaryValue();
+						expectToken(val, JsonToken.VALUE_STRING, "sessionId");
+						sessionId = parser.getText();
 					}
 					case KEY_ICE_UFRAG -> {
 						expectToken(val, JsonToken.VALUE_STRING, "iceUfrag");

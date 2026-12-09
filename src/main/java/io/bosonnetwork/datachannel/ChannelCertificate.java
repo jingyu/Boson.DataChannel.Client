@@ -45,7 +45,7 @@ import io.bosonnetwork.crypto.PemKeyCertificate;
 import io.bosonnetwork.crypto.Signature;
 
 /**
- * Ephemeral self-signed ECDSA P-256 TLS certificate and private key for {@link PeerChannel}
+ * Ephemeral self-signed ECDSA P-256 TLS certificate and private key for {@link DataChannel}
  * mutual TLS handshakes, with SHA-256 leaf fingerprint calculation and optional Boson Ed25519
  * identity binding verification.
  */

@@ -25,14 +25,13 @@ package io.bosonnetwork.datachannel;
 import java.net.InetAddress;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
 /**
- * Immutable configuration for {@link PeerChannel} and {@link PeerChannelManager}.
+ * Immutable configuration for {@link DataChannel} and {@link DataChannelManager}.
  */
-public final class PeerChannelConfig {
+public final class DataChannelConfig {
 	/** Default QUIC ALPN protocol string. */
 	public static final String DEFAULT_ALPN = SignalMessage.DEFAULT_ALPN;
 
@@ -49,10 +48,10 @@ public final class PeerChannelConfig {
 	public static final Duration DEFAULT_MAX_OFFER_AGE = Duration.ofMinutes(5);
 
 	/** Default maximum concurrent peer-initiated bidirectional streams. */
-	public static final long DEFAULT_MAX_BIDI_STREAMS = 100L;
+	public static final long DEFAULT_MAX_BIDI_STREAMS = 128L;
 
 	/** Default maximum concurrent peer-initiated unidirectional streams. */
-	public static final long DEFAULT_MAX_UNI_STREAMS = 100L;
+	public static final long DEFAULT_MAX_UNI_STREAMS = 128L;
 
 	/** Default connection-level receive flow-control window (4 MiB). */
 	public static final long DEFAULT_INITIAL_MAX_DATA = 4L * 1024L * 1024L;
@@ -82,7 +81,7 @@ public final class PeerChannelConfig {
 	private final boolean enableHostCandidates;
 	private final List<InetAddress> bindAddresses;
 
-	private PeerChannelConfig(Builder builder) {
+	private DataChannelConfig(Builder builder) {
 		this.alpn = builder.alpn;
 		this.connectTimeout = builder.connectTimeout;
 		this.idleTimeout = builder.idleTimeout;
@@ -97,7 +96,7 @@ public final class PeerChannelConfig {
 		this.requireIdentityBinding = builder.requireIdentityBinding;
 		this.trickleIce = builder.trickleIce;
 		this.enableHostCandidates = builder.enableHostCandidates;
-		this.bindAddresses = Collections.unmodifiableList(new ArrayList<>(builder.bindAddresses));
+		this.bindAddresses = List.copyOf(builder.bindAddresses);
 	}
 
 	/**
@@ -114,7 +113,7 @@ public final class PeerChannelConfig {
 	 *
 	 * @return default configuration
 	 */
-	public static PeerChannelConfig defaults() {
+	public static DataChannelConfig defaults() {
 		return builder().build();
 	}
 
@@ -193,7 +192,7 @@ public final class PeerChannelConfig {
 		return maxOfferAge;
 	}
 
-	/** Builder for immutable {@link PeerChannelConfig} instances. */
+	/** Builder for immutable {@link DataChannelConfig} instances. */
 	public static final class Builder {
 		private String alpn = DEFAULT_ALPN;
 		private Duration connectTimeout = DEFAULT_CONNECT_TIMEOUT;
@@ -221,7 +220,7 @@ public final class PeerChannelConfig {
 		 * @return this builder
 		 */
 		public Builder alpn(String alpn) {
-			if (alpn == null || alpn.isEmpty()) {
+			if (Objects.requireNonNull(alpn, "alpn").isEmpty()) {
 				throw new IllegalArgumentException("alpn must be non-empty");
 			}
 			this.alpn = alpn;
@@ -430,12 +429,12 @@ public final class PeerChannelConfig {
 		}
 
 		/**
-		 * Builds the immutable {@link PeerChannelConfig}.
+		 * Builds the immutable {@link DataChannelConfig}.
 		 *
 		 * @return the configuration
 		 */
-		public PeerChannelConfig build() {
-			return new PeerChannelConfig(this);
+		public DataChannelConfig build() {
+			return new DataChannelConfig(this);
 		}
 	}
 }

@@ -23,7 +23,7 @@
 package io.bosonnetwork.datachannel;
 
 /**
- * Lifecycle state of a {@link PeerChannel}.
+ * Lifecycle state of a {@link DataChannel}.
  */
 public enum ChannelState {
 	/** Channel created, awaiting ICE server fetch and initial local setup. */

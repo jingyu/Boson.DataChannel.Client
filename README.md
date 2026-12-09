@@ -17,10 +17,10 @@ the negotiated transport path.
   signaling (`VERIFY_FINGERPRINT`), with optional Boson Ed25519 identity binding verification
   (`requireIdentityBinding(true)`).
 - **Streams with real backpressure and unreliable datagrams:**
-  - `PeerStream` supports bidirectional and unidirectional streams with `CompletableFuture`
+  - `DataStream` supports bidirectional and unidirectional streams with `CompletableFuture`
     `read()` / `write(byte[], boolean fin)` / `finish()` / `reset(long)` backed by QUIC stream
     and connection flow control.
-  - `PeerChannel.sendDatagram(byte[])` and `PeerChannelListener.onDatagram(...)` carry unreliable
+  - `DataChannel.sendDatagram(byte[])` and `DataChannelListener.onDatagram(...)` carry unreliable
     low-latency datagrams bounded by `getMaxDatagramSize()`.
 - **Pluggable signaling SPI & compact CBOR wire format:** Decouples signaling behind
   `SignalingChannel` using a compact integer-keyed CBOR schema (`SignalCodec`, 13-byte IPv4 /
@@ -29,26 +29,28 @@ the negotiated transport path.
 - **Reference DHT signaling adapter:** `DhtSignalingChannel` uses `Node.storeValue` and
   `Node.subscribeValue` over directional DH-derived Ed25519 slot keypairs with automatic cumulative
   candidate snapshot coalescing.
-- **Boson TURN REST integration:** `RestIceServerProvider` fetches fresh per-session STUN/TURN
-  credentials from a Boson super node's `GET /v1/credentials` endpoint using an async bearer token
-  supplier (such as `directorClient::getAccessToken`) and supports `HybridTrustManager` pinning.
+- **Boson TURN REST integration:** `BosonIceServerProvider` fetches fresh per-session STUN/TURN
+  credentials from a Boson super node's `GET /v1/credentials` endpoint using self-issued device
+  CWT tokens (`userId` + `deviceIdentity`), retries once on HTTP 401 clock skew via the response
+  `Date` header, and pins self-signed TLS certificates to `turnServicePeerId` via
+  `HybridTrustManager`.
 - **Deterministic glare resolution & clean teardown:** Simultaneous offers between two peers
-  converge transparently to a single connected `PeerChannel`, and graceful close flushes QUIC
+  converge transparently to a single connected `DataChannel`, and graceful close flushes QUIC
   `CONNECTION_CLOSE` plus TURN `Lifetime = 0` DELETE before releasing sockets and native handles.
 
 ## Core Types
 
 | Type | Role |
 |---|---|
-| `PeerChannelManager` | Coordinates outbound `openChannel(...)`, incoming offers, and simultaneous-open glare resolution |
-| `PeerChannel` | Active QUIC-over-ICE peer session (`openStream`, `openUnidirectionalStream`, `sendDatagram`, `close`) |
-| `PeerStream` | Bidirectional or unidirectional QUIC stream with flow-controlled `read`, `write`, `finish`, and `reset` |
-| `PeerChannelListener` | Event-loop callbacks (`onStateChanged`, `onStream`, `onDatagram`, `onClosed`) |
-| `PeerChannelConfig` | Immutable channel settings (ALPN, timeouts, keepalive, flow-control windows, identity binding, ICE options) |
+| `DataChannelManager` | Coordinates outbound `openChannel(...)`, incoming offers, and simultaneous-open glare resolution |
+| `DataChannel` | Active QUIC-over-ICE peer session (`openStream`, `openUnidirectionalStream`, `sendDatagram`, `close`) |
+| `DataStream` | Bidirectional or unidirectional QUIC stream with flow-controlled `read`, `write`, `finish`, and `reset` |
+| `DataChannelListener` | Event-loop callbacks (`onStateChanged`, `onStream`, `onDatagram`, `onClosed`) |
+| `DataChannelConfig` | Immutable channel settings (ALPN, timeouts, keepalive, flow-control windows, identity binding, ICE options) |
 | `SignalingChannel` | Pluggable signaling SPI (`send`, `onMessage`) |
 | `DhtSignalingChannel` | Reference `SignalingChannel` backed by Boson DHT encrypted mutable values and subscriptions |
 | `SignalMessage`, `SignalCandidate`, `SignalCodec` | Compact integer-keyed CBOR signaling wire DTOs and codec |
-| `IceServer`, `IceServerProvider`, `RestIceServerProvider` | STUN/TURN server descriptors and Boson TURN REST credential fetcher |
+| `IceServer`, `IceServerProvider`, `BosonIceServerProvider` | STUN/TURN server descriptors and Boson TURN REST ICE server provider |
 | `ChannelCertificate` | Ephemeral ECDSA P-256 certificate, SHA-256 fingerprint, and Ed25519 identity binding verification |
 | `ChannelState`, `ChannelException` | Lifecycle state enum and structured error codes |
 
@@ -103,29 +105,31 @@ runtimeOnly("io.bosonnetwork:boson-ice-android:0.4.3.1-SNAPSHOT")
 DhtSignalingChannel signaling = new DhtSignalingChannel(node);
 signaling.subscribePeer(remotePeerId);
 
-// Fresh per-session TURN credentials from a Boson super node
-RestIceServerProvider turn = RestIceServerProvider.builder(
-        vertx,
-        "https://node.example.com/turn",
-        directorClient::getAccessToken)
-        .nodeId(superNodeId)
+// Fresh per-session TURN credentials from a Boson TURN service
+// (or configure via DataChannelManager.builder(...).iceServer(turnServicePeerId, turnServiceUrl))
+BosonIceServerProvider turn = BosonIceServerProvider.builder(vertx)
+        .userId(userId)
+        .deviceIdentity(deviceIdentity)
+        .turnServicePeerId(turnServicePeerId)
+        .turnServiceUrl("https://node.example.com/turn")
         .build();
 ```
 
-### 2. Create a `PeerChannelManager` and open a channel
+### 2. Create a `DataChannelManager` and open a channel
 
 ```java
-PeerChannelConfig config = PeerChannelConfig.builder()
+DataChannelConfig config = DataChannelConfig.builder()
         .requireIdentityBinding(true)
         .build();
 
-PeerChannelManager manager = PeerChannelManager.builder(vertx, localPeerId, signaling)
-        .identityPrivateKey(localIdentityPrivateKey)
+DataChannelManager manager = DataChannelManager.builder(vertx, signaling)
+        .userId(userId)
+        .deviceIdentity(deviceIdentity)
         .iceServerProvider(turn)
         .config(config)
-        .incomingHandler((fromPeerId, offer) -> new PeerChannelListener() {
+        .incomingHandler((fromPeerId, offer) -> new DataChannelListener() {
             @Override
-            public void onStream(PeerChannel ch, PeerStream stream) {
+            public void onStream(DataChannel ch, DataStream stream) {
                 stream.read().thenAccept(chunk -> {
                     if (chunk != null) {
                         stream.write(chunk, true);
@@ -134,20 +138,20 @@ PeerChannelManager manager = PeerChannelManager.builder(vertx, localPeerId, sign
             }
 
             @Override
-            public void onDatagram(PeerChannel ch, byte[] datagram) {
+            public void onDatagram(DataChannel ch, byte[] datagram) {
                 ch.sendDatagram(datagram);
             }
         })
         .build();
 
-PeerChannel channel = manager.openChannel(remotePeerId, new PeerChannelListener() {
+DataChannel channel = manager.openChannel(remotePeerId, new DataChannelListener() {
     @Override
-    public void onDatagram(PeerChannel ch, byte[] datagram) {
+    public void onDatagram(DataChannel ch, byte[] datagram) {
         // Handle incoming unreliable datagram
     }
 
     @Override
-    public void onClosed(PeerChannel ch, Throwable cause) {
+    public void onClosed(DataChannel ch, Throwable cause) {
         // Channel reached CLOSED or FAILED
     }
 }).join();
@@ -157,7 +161,7 @@ PeerChannel channel = manager.openChannel(remotePeerId, new PeerChannelListener(
 
 ```java
 // Reliable bidirectional stream
-PeerStream stream = channel.openStream().join();
+DataStream stream = channel.openStream().join();
 stream.write("hello".getBytes(StandardCharsets.UTF_8), true).join();
 byte[] reply = stream.read().join(); // null on clean peer FIN
 
@@ -172,7 +176,7 @@ channel.close(0L, "done").join();
 
 - **Role assignment:** Offerer acts as ICE Controlling and QUIC Server (`Connection.accept`);
   Answerer acts as ICE Controlled and QUIC Client (`Connection.connect`).
-- **Virtual QUIC path:** `PeerChannel` presents a stable virtual 4-tuple to `BosonQuiche` so ICE
+- **Virtual QUIC path:** `DataChannel` presents a stable virtual 4-tuple to `BosonQuiche` so ICE
   candidate-pair switching underneath does not disturb QUIC path state.
 - **MTU and keepalive:** Outgoing QUIC UDP payloads default to 1200 bytes (`discoverPmtu(false)`)
   for safe headroom over TURN framing and cellular paths. Periodic QUIC ACK-eliciting keepalives
@@ -192,9 +196,9 @@ mvn -pl clients/data-channel -am verify -Dgpg.skip=true
 Surefire runs with `-Xcheck:jni` enabled and covers:
 
 - Compact CBOR signaling round-trips, binary candidate packing, and DHT 808-byte budget trimming (`SignalCodecTest`)
-- TURN REST credential fetching, bearer auth, URI parsing, and no-cache behavior (`RestIceServerProviderTest`)
+- TURN REST credential fetching, self-issued CWT bearer auth, 401 clock-skew retry, `HybridTrustManager` pinning, URI parsing, and no-cache behavior (`BosonIceServerProviderTest`)
 - Ephemeral ECDSA P-256 certificate generation and Boson Ed25519 identity binding verification (`ChannelCertificateTest`)
-- End-to-end QUIC-over-ICE bidirectional/unidirectional streams, 2 MiB tight-window flow-control backpressure, QUIC datagrams and `DATAGRAM_TOO_LARGE`, `VERIFY_FINGERPRINT` tamper rejection, Ed25519 identity binding pass/fail, simultaneous-open glare convergence, and live relay-only TURN-UDP data transfer + `Lifetime = 0` DELETE (`PeerChannelIntegrationTest`)
+- End-to-end QUIC-over-ICE bidirectional/unidirectional streams, 2 MiB tight-window flow-control backpressure, QUIC datagrams and `DATAGRAM_TOO_LARGE`, `VERIFY_FINGERPRINT` tamper rejection, Ed25519 identity binding pass/fail, simultaneous-open glare convergence, and live relay-only TURN-UDP data transfer + `Lifetime = 0` DELETE (`DataChannelIntegrationTest`)
 
 ## License
 

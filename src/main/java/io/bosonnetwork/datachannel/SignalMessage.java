@@ -24,7 +24,6 @@ package io.bosonnetwork.datachannel;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -32,7 +31,7 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Plain immutable signaling message exchanged between two Boson peers to negotiate an ICE + QUIC
- * {@link PeerChannel}.
+ * {@link DataChannel}.
  *
  * <p>Serialized via {@link SignalCodec} as a compact integer-keyed CBOR map designed to fit well
  * inside the DHT encrypted value ceiling (808 bytes plaintext) and remain wire-compatible with
@@ -42,8 +41,11 @@ public final class SignalMessage {
 	/** Current wire protocol version. */
 	public static final int PROTOCOL_VERSION = 1;
 
-	/** Fixed session ID byte length (128 bits). */
-	public static final int SESSION_ID_BYTES = 16;
+	/** Minimum session ID length in characters. */
+	public static final int MIN_SESSION_ID_LENGTH = 8;
+
+	/** Maximum session ID length in characters. */
+	public static final int MAX_SESSION_ID_LENGTH = 64;
 
 	/** Fixed SHA-256 certificate fingerprint length in bytes. */
 	public static final int FINGERPRINT_BYTES = 32;
@@ -53,7 +55,7 @@ public final class SignalMessage {
 
 	private final int version;
 	private final SignalType type;
-	private final byte[] sessionId;
+	private final String sessionId;
 	private final @Nullable String iceUfrag;
 	private final @Nullable String icePassword;
 	private final byte @Nullable [] certFingerprint;
@@ -67,11 +69,11 @@ public final class SignalMessage {
 	private SignalMessage(Builder builder) {
 		this.version = builder.version;
 		this.type = builder.type;
-		this.sessionId = builder.sessionId.clone();
+		this.sessionId = builder.sessionId;
 		this.iceUfrag = builder.iceUfrag;
 		this.icePassword = builder.icePassword;
 		this.certFingerprint = builder.certFingerprint != null ? builder.certFingerprint.clone() : null;
-		this.candidates = Collections.unmodifiableList(new ArrayList<>(builder.candidates));
+		this.candidates = List.copyOf(builder.candidates);
 		this.endOfCandidates = builder.endOfCandidates;
 		this.alpn = builder.alpn;
 		this.tieBreaker = builder.tieBreaker;
@@ -83,10 +85,10 @@ public final class SignalMessage {
 	 * Starts building a {@link SignalMessage}.
 	 *
 	 * @param type      message type
-	 * @param sessionId 16-byte session identifier
+	 * @param sessionId session identifier string
 	 * @return a new builder
 	 */
-	public static Builder builder(SignalType type, byte[] sessionId) {
+	public static Builder builder(SignalType type, String sessionId) {
 		return new Builder(type, sessionId);
 	}
 
@@ -100,9 +102,9 @@ public final class SignalMessage {
 		return type;
 	}
 
-	/** @return defensive copy of the 16-byte session identifier */
-	public byte[] getSessionId() {
-		return sessionId.clone();
+	/** @return session identifier string */
+	public String getSessionId() {
+		return sessionId;
 	}
 
 	/** @return ICE username fragment (present on OFFER and ANSWER), or {@code null} */
@@ -158,7 +160,7 @@ public final class SignalMessage {
 		if (other instanceof SignalMessage that)
 			return version == that.version
 					&& type == that.type
-					&& Arrays.equals(sessionId, that.sessionId)
+					&& Objects.equals(sessionId, that.sessionId)
 					&& Objects.equals(iceUfrag, that.iceUfrag)
 					&& Objects.equals(icePassword, that.icePassword)
 					&& Arrays.equals(certFingerprint, that.certFingerprint)
@@ -174,9 +176,8 @@ public final class SignalMessage {
 
 	@Override
 	public int hashCode() {
-		int result = Objects.hash(version, type, iceUfrag, icePassword, candidates,
+		int result = Objects.hash(version, type, sessionId, iceUfrag, icePassword, candidates,
 				endOfCandidates, alpn, tieBreaker, reasonCode, createdAt);
-		result = 31 * result + Arrays.hashCode(sessionId);
 		result = 31 * result + Arrays.hashCode(certFingerprint);
 		return result;
 	}
@@ -191,7 +192,7 @@ public final class SignalMessage {
 	public static final class Builder {
 		private int version = PROTOCOL_VERSION;
 		private final SignalType type;
-		private final byte[] sessionId;
+		private final String sessionId;
 		private @Nullable String iceUfrag;
 		private @Nullable String icePassword;
 		private byte @Nullable [] certFingerprint;
@@ -202,13 +203,14 @@ public final class SignalMessage {
 		private int reasonCode;
 		private long createdAt;
 
-		private Builder(SignalType type, byte[] sessionId) {
+		private Builder(SignalType type, String sessionId) {
 			this.type = Objects.requireNonNull(type, "type");
 			Objects.requireNonNull(sessionId, "sessionId");
-			if (sessionId.length != SESSION_ID_BYTES) {
-				throw new IllegalArgumentException("sessionId must be exactly " + SESSION_ID_BYTES + " bytes");
+			if (sessionId.length() < MIN_SESSION_ID_LENGTH || sessionId.length() > MAX_SESSION_ID_LENGTH) {
+				throw new IllegalArgumentException("sessionId length must be between "
+						+ MIN_SESSION_ID_LENGTH + " and " + MAX_SESSION_ID_LENGTH + " characters");
 			}
-			this.sessionId = sessionId.clone();
+			this.sessionId = sessionId;
 		}
 
 		/**

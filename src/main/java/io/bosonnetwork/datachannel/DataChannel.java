@@ -64,7 +64,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.bosonnetwork.Id;
-import io.bosonnetwork.crypto.Signature;
+import io.bosonnetwork.crypto.CryptoIdentity;
 import io.bosonnetwork.ice.Candidate;
 import io.bosonnetwork.ice.ComponentState;
 import io.bosonnetwork.ice.IceAgent;
@@ -101,7 +101,7 @@ import io.bosonnetwork.utils.MonotonicClock;
 /**
  * End-to-end encrypted peer-to-peer QUIC-over-ICE data channel between two Boson peers.
  *
- * <p>Instances are created and coordinated by {@link PeerChannelManager}. All native ICE and QUIC
+ * <p>Instances are created and coordinated by {@link DataChannelManager}. All native ICE and QUIC
  * operations, sockets, and timers run on a single Vert.x event-loop {@link Context}.
  *
  * <p>Transport architecture:
@@ -115,8 +115,8 @@ import io.bosonnetwork.utils.MonotonicClock;
  *       identity binding verification via {@link ChannelCertificate}.</li>
  * </ul>
  */
-public final class PeerChannel implements AutoCloseable {
-	private static final Logger log = LoggerFactory.getLogger(PeerChannel.class);
+public final class DataChannel implements AutoCloseable {
+	private static final Logger log = LoggerFactory.getLogger(DataChannel.class);
 
 	private static final SecureRandom RANDOM = new SecureRandom();
 	private static final int QUIC_SCID_LEN = 16;
@@ -135,18 +135,18 @@ public final class PeerChannel implements AutoCloseable {
 
 	private final Vertx vertx;
 	private final Context context;
-	private final Id localPeerId;
+	private final CryptoIdentity deviceIdentity;
 	private final Id remotePeerId;
-	private final byte[] sessionId;
+	private final String sessionId;
 	private final boolean offerer;
 	private final long tieBreaker;
-	private final PeerChannelConfig config;
+	private final DataChannelConfig config;
 	private final SignalingChannel signaling;
 	private final IceServerProvider iceServerProvider;
-	private final PeerChannelListener listener;
+	private final DataChannelListener listener;
 	private final ChannelCertificate localCertificate;
 	private final IceCredentials localIceCredentials;
-	private final @Nullable Consumer<PeerChannel> onTerminateCallback;
+	private final @Nullable Consumer<DataChannel> onTerminateCallback;
 	private final long startNanos;
 
 	// Reusable direct ByteBuffers owned exclusively by this channel's context.
@@ -163,7 +163,7 @@ public final class PeerChannel implements AutoCloseable {
 	private volatile @Nullable SelectedPair selectedPair;
 	private volatile long cachedMaxDatagramSize = -1L;
 
-	private final CompletableFuture<PeerChannel> readyFuture = new CompletableFuture<>();
+	private final CompletableFuture<DataChannel> readyFuture = new CompletableFuture<>();
 	private final CompletableFuture<Void> closeFuture = new CompletableFuture<>();
 
 	private @Nullable IceAgent iceAgent;
@@ -189,7 +189,7 @@ public final class PeerChannel implements AutoCloseable {
 
 	private long nextLocalBidiStreamId;
 	private long nextLocalUniStreamId;
-	private final Map<Long, PeerStream> streams = new HashMap<>();
+	private final Map<Long, DataStream> streams = new HashMap<>();
 	private final Set<Long> streamsWithPendingWrites = new LinkedHashSet<>();
 
 	private final Map<InetSocketAddress, DatagramSocket> udpSockets = new HashMap<>();
@@ -208,17 +208,16 @@ public final class PeerChannel implements AutoCloseable {
 	private boolean disposed;
 	private @Nullable Throwable terminalCause;
 
-	PeerChannel(Vertx vertx, Id localPeerId, Id remotePeerId, byte[] sessionId,
-			boolean offerer, long tieBreaker,
-			Signature.@Nullable PrivateKey identityPrivateKey,
-			PeerChannelConfig config, SignalingChannel signaling,
-			IceServerProvider iceServerProvider, PeerChannelListener listener,
-			@Nullable Consumer<PeerChannel> onTerminateCallback) throws ChannelException {
+	DataChannel(Vertx vertx, CryptoIdentity deviceIdentity, Id remotePeerId, String sessionId,
+				boolean offerer, long tieBreaker,
+				DataChannelConfig config, SignalingChannel signaling,
+				IceServerProvider iceServerProvider, DataChannelListener listener,
+				@Nullable Consumer<DataChannel> onTerminateCallback) throws ChannelException {
 		this.vertx = Objects.requireNonNull(vertx, "vertx");
 		this.context = vertx.getOrCreateContext();
-		this.localPeerId = Objects.requireNonNull(localPeerId, "localPeerId");
+		this.deviceIdentity = Objects.requireNonNull(deviceIdentity, "deviceIdentity");
 		this.remotePeerId = Objects.requireNonNull(remotePeerId, "remotePeerId");
-		this.sessionId = sessionId.clone();
+		this.sessionId = sessionId;
 		this.offerer = offerer;
 		this.tieBreaker = tieBreaker;
 		this.config = Objects.requireNonNull(config, "config");
@@ -229,7 +228,7 @@ public final class PeerChannel implements AutoCloseable {
 		this.startNanos = MonotonicClock.elapsedNanos();
 		this.negotiatedAlpn = config.getAlpn();
 
-		this.localCertificate = ChannelCertificate.generate(identityPrivateKey);
+		this.localCertificate = ChannelCertificate.generate(deviceIdentity.getKeyPair().privateKey());
 		this.localIceCredentials = IceCredentials.random();
 
 		// Offerer acts as QUIC Server (stream IDs 1, 5, ... / 3, 7, ...);
@@ -245,7 +244,7 @@ public final class PeerChannel implements AutoCloseable {
 
 	/** @return the local Boson peer ID */
 	public Id getLocalPeerId() {
-		return localPeerId;
+		return deviceIdentity.getId();
 	}
 
 	/** @return the remote Boson peer ID */
@@ -253,9 +252,9 @@ public final class PeerChannel implements AutoCloseable {
 		return remotePeerId;
 	}
 
-	/** @return defensive copy of the 16-byte session identifier */
-	public byte[] getSessionId() {
-		return sessionId.clone();
+	/** @return session identifier string */
+	public String getSessionId() {
+		return sessionId;
 	}
 
 	/** @return {@code true} if this side initiated the channel (ICE controlling, QUIC server) */
@@ -295,7 +294,7 @@ public final class PeerChannel implements AutoCloseable {
 	 *
 	 * @return readiness future
 	 */
-	public CompletableFuture<PeerChannel> ready() {
+	public CompletableFuture<DataChannel> ready() {
 		return readyFuture;
 	}
 
@@ -334,23 +333,23 @@ public final class PeerChannel implements AutoCloseable {
 	/**
 	 * Opens a new locally-initiated bidirectional QUIC stream.
 	 *
-	 * @return a future completing with the new {@link PeerStream}
+	 * @return a future completing with the new {@link DataStream}
 	 */
-	public CompletableFuture<PeerStream> openStream() {
+	public CompletableFuture<DataStream> openStream() {
 		return openStreamInternal(true);
 	}
 
 	/**
 	 * Opens a new locally-initiated unidirectional (send-only) QUIC stream.
 	 *
-	 * @return a future completing with the new {@link PeerStream}
+	 * @return a future completing with the new {@link DataStream}
 	 */
-	public CompletableFuture<PeerStream> openUnidirectionalStream() {
+	public CompletableFuture<DataStream> openUnidirectionalStream() {
 		return openStreamInternal(false);
 	}
 
-	private CompletableFuture<PeerStream> openStreamInternal(boolean bidirectional) {
-		CompletableFuture<PeerStream> future = new CompletableFuture<>();
+	private CompletableFuture<DataStream> openStreamInternal(boolean bidirectional) {
+		CompletableFuture<DataStream> future = new CompletableFuture<>();
 		runOnChannelContext(() -> {
 			Connection conn = quicConn;
 			if (state != ChannelState.CONNECTED || conn == null || conn.isClosed() || conn.isDraining()) {
@@ -384,7 +383,7 @@ public final class PeerChannel implements AutoCloseable {
 			} else {
 				nextLocalUniStreamId += 4L;
 			}
-			PeerStream stream = new PeerStream(this, id, bidirectional, true);
+			DataStream stream = new DataStream(this, id, bidirectional, true);
 			stream.nativeOpened = true;
 			streams.put(id, stream);
 			future.complete(stream);
@@ -474,7 +473,7 @@ public final class PeerChannel implements AutoCloseable {
 		return closeFuture;
 	}
 
-	// Called by PeerChannelManager when this offer yields to a winning simultaneous remote offer.
+	// Called by DataChannelManager when this offer yields to a winning simultaneous remote offer.
 	void yieldSilentlyForGlare() {
 		runOnChannelContext(() -> {
 			silentYield = true;
@@ -484,7 +483,7 @@ public final class PeerChannel implements AutoCloseable {
 		});
 	}
 
-	// Called by PeerChannelManager to discard a newly constructed channel that was never started
+	// Called by DataChannelManager to discard a newly constructed channel that was never started
 	// (no sockets, timers, or native handles exist yet) without invoking any listener callbacks.
 	void disposeUnusedSilently() {
 		silentYield = true;
@@ -1480,21 +1479,21 @@ public final class PeerChannel implements AutoCloseable {
 			if (disposed || state != ChannelState.CONNECTED) {
 				return;
 			}
-			PeerStream stream = streams.get(streamId);
+			DataStream stream = streams.get(streamId);
 			if (stream == null) {
 				boolean bidi = (streamId & 0x2L) == 0L;
 				boolean serverInitiated = (streamId & 0x1L) != 0L;
 				boolean localInit = (serverInitiated == offerer);
-				stream = new PeerStream(this, streamId, bidi, localInit);
+				stream = new DataStream(this, streamId, bidi, localInit);
 				streams.put(streamId, stream);
-				PeerStream newStream = stream;
+				DataStream newStream = stream;
 				invokeListener(() -> listener.onStream(this, newStream));
 			}
 			drainStreamRead(conn, stream);
 		}
 	}
 
-	private void drainStreamRead(Connection conn, PeerStream stream) {
+	private void drainStreamRead(Connection conn, DataStream stream) {
 		if (!stream.nativeOpened) {
 			return;
 		}
@@ -1547,7 +1546,7 @@ public final class PeerChannel implements AutoCloseable {
 			if (disposed || state != ChannelState.CONNECTED) {
 				return;
 			}
-			PeerStream stream = streams.get(streamId);
+			DataStream stream = streams.get(streamId);
 			if (stream == null || stream.pendingWrites.isEmpty()) {
 				streamsWithPendingWrites.remove(streamId);
 				continue;
@@ -1556,9 +1555,9 @@ public final class PeerChannel implements AutoCloseable {
 		}
 	}
 
-	private void flushStreamWrites(Connection conn, PeerStream stream) {
+	private void flushStreamWrites(Connection conn, DataStream stream) {
 		while (!disposed && !stream.pendingWrites.isEmpty() && stream.writeError == null) {
-			PeerStream.PendingWrite entry = stream.pendingWrites.peek();
+			DataStream.PendingWrite entry = stream.pendingWrites.peek();
 			if (entry == null) {
 				break;
 			}
@@ -1618,7 +1617,7 @@ public final class PeerChannel implements AutoCloseable {
 		maybeEvictStream(stream);
 	}
 
-	private boolean maybeEvictStream(PeerStream stream) {
+	private boolean maybeEvictStream(DataStream stream) {
 		if (stream.isFullyTerminated()) {
 			boolean removed = streams.remove(stream.getId(), stream);
 			streamsWithPendingWrites.remove(stream.getId());
@@ -1773,9 +1772,9 @@ public final class PeerChannel implements AutoCloseable {
 		return err != null && !err.application && err.code >= 0x100L && err.code <= 0x1ffL;
 	}
 
-	// ---- Stream operations invoked from PeerStream ----------------------------------------------
+	// ---- Stream operations invoked from DataStream ----------------------------------------------
 
-	void enqueueStreamWrite(PeerStream stream, byte[] data, boolean fin, CompletableFuture<Void> future) {
+	void enqueueStreamWrite(DataStream stream, byte[] data, boolean fin, CompletableFuture<Void> future) {
 		runOnChannelContext(() -> {
 			Connection conn = quicConn;
 			if (state != ChannelState.CONNECTED || conn == null || conn.isClosed() || conn.isDraining()) {
@@ -1795,14 +1794,14 @@ public final class PeerChannel implements AutoCloseable {
 			if (fin) {
 				stream.localFinQueued = true;
 			}
-			stream.pendingWrites.add(new PeerStream.PendingWrite(data, fin, future));
+			stream.pendingWrites.add(new DataStream.PendingWrite(data, fin, future));
 			streamsWithPendingWrites.add(stream.getId());
 			flushStreamWrites(conn, stream);
 			driveQuicSend();
 		});
 	}
 
-	void enqueueStreamRead(PeerStream stream, CompletableFuture<byte @Nullable []> future) {
+	void enqueueStreamRead(DataStream stream, CompletableFuture<byte @Nullable []> future) {
 		runOnChannelContext(() -> {
 			if (future.isDone()) {
 				return;
@@ -1850,7 +1849,7 @@ public final class PeerChannel implements AutoCloseable {
 		});
 	}
 
-	void resetStream(PeerStream stream, long errorCode, CompletableFuture<Void> future) {
+	void resetStream(DataStream stream, long errorCode, CompletableFuture<Void> future) {
 		runOnChannelContext(() -> {
 			Connection conn = quicConn;
 			if (conn != null && !disposed && !conn.isClosed() && !conn.isDraining()) {
@@ -2040,10 +2039,10 @@ public final class PeerChannel implements AutoCloseable {
 		ChannelException streamCloseErr = cause instanceof ChannelException ce
 				? ce
 				: new ChannelException(ChannelException.ErrorCode.CLOSED, "Channel closed", cause);
-		List<PeerStream> remainingStreams = new ArrayList<>(streams.values());
+		List<DataStream> remainingStreams = new ArrayList<>(streams.values());
 		streams.clear();
 		streamsWithPendingWrites.clear();
-		for (PeerStream stream : remainingStreams) {
+		for (DataStream stream : remainingStreams) {
 			stream.failAll(streamCloseErr);
 		}
 
@@ -2089,7 +2088,7 @@ public final class PeerChannel implements AutoCloseable {
 		try {
 			action.run();
 		} catch (RuntimeException e) {
-			log.warn("Unhandled exception in PeerChannelListener", e);
+			log.warn("Unhandled exception in DataChannelListener", e);
 		}
 	}
 

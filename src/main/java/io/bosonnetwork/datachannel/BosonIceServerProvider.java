@@ -32,9 +32,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Supplier;
 
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -44,6 +42,7 @@ import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpClientOptions;
 import io.vertx.core.http.HttpClientRequest;
 import io.vertx.core.http.HttpClientResponse;
+import io.vertx.core.http.HttpHeaders;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.RequestOptions;
 import io.vertx.core.json.JsonArray;
@@ -55,19 +54,27 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.bosonnetwork.Id;
+import io.bosonnetwork.Identity;
 import io.bosonnetwork.crypto.HybridTrustManager;
+import io.bosonnetwork.service.AccessScope;
 import io.bosonnetwork.vertx.ContextualFuture;
+import io.bosonnetwork.web.HttpDate;
+import io.bosonnetwork.web.client.AccessTokenSource;
+import io.bosonnetwork.web.client.SelfIssuedAccessTokens;
 
 /**
  * {@link IceServerProvider} that fetches ephemeral STUN/TURN credentials from a Boson super node's
  * TURN REST endpoint ({@code GET /v1/credentials}).
  *
- * <p>Authentication uses a bearer access token supplied asynchronously (for example,
- * {@code directorClient::getAccessToken}). Credentials are fetched fresh on every call and never
- * cached across sessions.
+ * <p>Authentication uses short-lived CWT bearer tokens self-issued by {@code deviceIdentity} on
+ * behalf of {@code userId} for audience {@code turnServicePeerId} ({@link SelfIssuedAccessTokens}),
+ * automatically retrying once on HTTP 401 clock skew using the server {@code Date} header. HTTPS
+ * connections pin self-signed certificates to {@code turnServicePeerId} via
+ * {@link HybridTrustManager}. Credentials are fetched fresh on every call and never cached across
+ * sessions.
  */
-public final class RestIceServerProvider implements IceServerProvider, AutoCloseable {
-	private static final Logger log = LoggerFactory.getLogger(RestIceServerProvider.class);
+public final class BosonIceServerProvider implements IceServerProvider, AutoCloseable {
+	private static final Logger log = LoggerFactory.getLogger(BosonIceServerProvider.class);
 
 	private static final String CREDENTIALS_PATH = "/v1/credentials";
 	private static final long REQUEST_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(15);
@@ -80,12 +87,16 @@ public final class RestIceServerProvider implements IceServerProvider, AutoClose
 	private final String host;
 	private final int port;
 	private final @Nullable SocketAddress serverOverride;
-	private final Supplier<CompletableFuture<String>> accessTokenSupplier;
+	private final AccessTokenSource tokenSource;
 	private volatile boolean closed;
 
-	private RestIceServerProvider(Builder builder) {
+	private BosonIceServerProvider(Builder builder) {
 		this.vertx = builder.vertx;
-		this.accessTokenSupplier = builder.accessTokenSupplier;
+
+		Objects.requireNonNull(builder.userId, "User ID must be set");
+		Objects.requireNonNull(builder.deviceIdentity, "Device identity must be set");
+		Objects.requireNonNull(builder.turnServicePeerId, "TURN service peer ID must be set");
+		Objects.requireNonNull(builder.turnServiceUrl, "TURN service URL must be set");
 
 		URL url;
 		try {
@@ -119,91 +130,88 @@ public final class RestIceServerProvider implements IceServerProvider, AutoClose
 
 		if (ssl) {
 			options.setEnabledSecureTransportProtocols(Set.of("TLSv1.2", "TLSv1.3"));
-			if (builder.nodeId != null) {
-				options.setTrustOptions(TrustOptions.wrap(
-						new HybridTrustManager(builder.nodeId.toString(), builder.nodeId.bytesUnsafe())));
-			}
+			options.setTrustOptions(TrustOptions.wrap(new HybridTrustManager(
+					builder.turnServicePeerId.toString(), builder.turnServicePeerId.bytesUnsafe())));
 		}
+
+		tokenSource = SelfIssuedAccessTokens.builder(builder.deviceIdentity)
+				.subject(builder.userId)
+				.clientId(builder.deviceIdentity.getId())
+				.scope(AccessScope.CLIENT)
+				.audience(builder.turnServicePeerId)
+				.logger(log)
+				.build();
 
 		this.httpClient = vertx.createHttpClient(options);
 	}
 
 	/**
-	 * Starts building a {@link RestIceServerProvider}.
+	 * Starts building a {@link BosonIceServerProvider}.
 	 *
-	 * @param vertx               Vert.x instance
-	 * @param turnServiceUrl      base URL of the Boson TURN credential service (e.g. {@code https://node.example/turn})
-	 * @param accessTokenSupplier async supplier of a bearer access token with {@code aud = nodeId} and {@code scope = api:client}
+	 * @param vertx Vert.x instance
 	 * @return a new builder
 	 */
-	public static Builder builder(Vertx vertx, String turnServiceUrl,
-			Supplier<CompletableFuture<String>> accessTokenSupplier) {
-		return new Builder(vertx, turnServiceUrl, accessTokenSupplier);
+	public static Builder builder(Vertx vertx) {
+		return new Builder(vertx);
 	}
 
 	@Override
 	public CompletableFuture<List<IceServer>> getIceServers() {
 		if (closed) {
-			return CompletableFuture.failedFuture(
-					new ChannelException(ChannelException.ErrorCode.CLOSED, "RestIceServerProvider is closed"));
+			return ContextualFuture.failedFuture(
+					new ChannelException(ChannelException.ErrorCode.CLOSED, "BosonIceServerProvider is closed"));
 		}
 
-		CompletableFuture<String> tokenFuture;
-		try {
-			tokenFuture = Objects.requireNonNull(accessTokenSupplier.get(), "accessTokenSupplier returned null");
-		} catch (RuntimeException e) {
-			return CompletableFuture.failedFuture(
-					new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
-							"Failed to obtain TURN access token: " + e.getMessage(), e));
-		}
-
-		return tokenFuture.handle((token, err) -> {
-			if (err != null) {
-				Throwable cause = (err instanceof CompletionException && err.getCause() != null)
-						? err.getCause()
-						: err;
-				throw new CompletionException(new ChannelException(
-						ChannelException.ErrorCode.TURN_ERROR,
-						"Failed to obtain TURN access token: " + cause.getMessage(), cause));
-			}
-			if (token == null || token.isEmpty()) {
-				throw new CompletionException(new ChannelException(
-						ChannelException.ErrorCode.TURN_ERROR,
-						"TURN access token supplier returned an empty token"));
-			}
-			return token;
-		}).thenCompose(this::fetchWithToken);
-	}
-
-	private CompletableFuture<List<IceServer>> fetchWithToken(String accessToken) {
-		if (closed) {
-			return CompletableFuture.failedFuture(
-					new ChannelException(ChannelException.ErrorCode.CLOSED, "RestIceServerProvider is closed"));
-		}
-
-		RequestOptions request = new RequestOptions()
-				.setMethod(HttpMethod.GET)
-				.setURI(basePath + CREDENTIALS_PATH)
-				.setIdleTimeout(REQUEST_TIMEOUT_MS)
-				.putHeader("Authorization", "Bearer " + accessToken)
-				.putHeader("Accept", "application/json");
-		if (serverOverride != null) {
-			request.setServer(serverOverride).setHost(host).setPort(port);
-		}
-
-		Future<List<IceServer>> fut = ContextualFuture.callOnVertxThread(vertx, () ->
-				httpClient.request(request)
-						.compose(HttpClientRequest::send)
-						.compose(RestIceServerProvider::readAndParseResponse))
+		return ContextualFuture.of(ContextualFuture.callOnVertxThread(vertx, () ->
+				nextToken().compose(token -> sendRequest(token).compose(res -> {
+					// A 401 refusal that blames our clock is retried once with a clock-adjusted token.
+					if (res.statusCode() != 401
+							|| !tokenSource.rejected(token, HttpDate.parse(res.getHeader(HttpHeaders.DATE)))) {
+						return readAndParseResponse(res);
+					}
+					res.exceptionHandler(ignored -> {});
+					res.body().onComplete(ignored -> {});
+					return nextToken().compose(fresh -> sendRequest(fresh)
+							.compose(BosonIceServerProvider::readAndParseResponse));
+				}))
 				.recover(err -> {
 					if (err instanceof ChannelException) {
 						return Future.failedFuture(err);
 					}
 					return Future.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
 							"TURN credential request failed: " + err.getMessage(), err));
-				});
+				})));
+	}
 
-		return ContextualFuture.of(fut);
+	private Future<String> nextToken() {
+		if (closed) {
+			return Future.failedFuture(
+					new ChannelException(ChannelException.ErrorCode.CLOSED, "BosonIceServerProvider is closed"));
+		}
+		return tokenSource.token().transform(ar -> ar.succeeded()
+				? Future.succeededFuture(ar.result())
+				: Future.failedFuture(new ChannelException(
+						ChannelException.ErrorCode.TURN_ERROR,
+						"Failed to obtain TURN access token: " + ar.cause().getMessage(), ar.cause())));
+	}
+
+	private Future<HttpClientResponse> sendRequest(String accessToken) {
+		if (closed) {
+			return Future.failedFuture(
+					new ChannelException(ChannelException.ErrorCode.CLOSED, "BosonIceServerProvider is closed"));
+		}
+
+		RequestOptions request = new RequestOptions()
+				.setMethod(HttpMethod.GET)
+				.setURI(basePath + CREDENTIALS_PATH)
+				.setIdleTimeout(REQUEST_TIMEOUT_MS)
+				.putHeader(HttpHeaders.AUTHORIZATION, "Bearer " + accessToken)
+				.putHeader(HttpHeaders.ACCEPT, "application/json");
+		if (serverOverride != null) {
+			request.setServer(serverOverride).setHost(host).setPort(port);
+		}
+
+		return httpClient.request(request).compose(HttpClientRequest::send);
 	}
 
 	private static Future<List<IceServer>> readAndParseResponse(HttpClientResponse res) {
@@ -303,30 +311,62 @@ public final class RestIceServerProvider implements IceServerProvider, AutoClose
 		httpClient.close();
 	}
 
-	/** Builder for {@link RestIceServerProvider}. */
+	/** Builder for {@link BosonIceServerProvider}. */
 	public static final class Builder {
 		private final Vertx vertx;
-		private final String turnServiceUrl;
-		private final Supplier<CompletableFuture<String>> accessTokenSupplier;
-		private @Nullable Id nodeId;
+		private @Nullable Id userId;
+		private @Nullable Identity deviceIdentity;
+		private @Nullable Id turnServicePeerId;
+		private @Nullable String turnServiceUrl;
 		private @Nullable InetSocketAddress resolveToAddress;
 
-		private Builder(Vertx vertx, String turnServiceUrl,
-				Supplier<CompletableFuture<String>> accessTokenSupplier) {
+		private Builder(Vertx vertx) {
 			this.vertx = Objects.requireNonNull(vertx, "vertx");
-			this.turnServiceUrl = Objects.requireNonNull(turnServiceUrl, "turnServiceUrl");
-			this.accessTokenSupplier = Objects.requireNonNull(accessTokenSupplier, "accessTokenSupplier");
 		}
 
 		/**
-		 * Sets the Boson super node ID used to pin self-signed HTTPS certificates via
-		 * {@link HybridTrustManager}.
+		 * Sets the Boson user ID used as the CWT {@code sub} claim.
 		 *
-		 * @param nodeId super node ID, or {@code null} for standard CA verification only
+		 * @param userId Boson user ID
 		 * @return this builder
 		 */
-		public Builder nodeId(@Nullable Id nodeId) {
-			this.nodeId = nodeId;
+		public Builder userId(Id userId) {
+			this.userId = Objects.requireNonNull(userId);
+			return this;
+		}
+
+		/**
+		 * Sets the local device identity used to sign self-issued CWT bearer tokens.
+		 *
+		 * @param deviceIdentity local device identity
+		 * @return this builder
+		 */
+		public Builder deviceIdentity(Identity deviceIdentity) {
+			this.deviceIdentity = Objects.requireNonNull(deviceIdentity);
+			return this;
+		}
+
+		/**
+		 * Sets the TURN service peer ID used as the CWT {@code aud} claim and for
+		 * {@link HybridTrustManager} TLS certificate pinning.
+		 *
+		 * @param turnServicePeerId TURN service peer ID
+		 * @return this builder
+		 */
+		public Builder turnServicePeerId(Id turnServicePeerId) {
+			this.turnServicePeerId = Objects.requireNonNull(turnServicePeerId);
+			return this;
+		}
+
+		/**
+		 * Sets the base HTTP or HTTPS URL of the Boson TURN credential service
+		 * (for example, {@code https://node.example.com/turn}).
+		 *
+		 * @param turnServiceUrl TURN service base URL
+		 * @return this builder
+		 */
+		public Builder turnServiceUrl(String turnServiceUrl) {
+			this.turnServiceUrl = Objects.requireNonNull(turnServiceUrl);
 			return this;
 		}
 
@@ -343,12 +383,12 @@ public final class RestIceServerProvider implements IceServerProvider, AutoClose
 		}
 
 		/**
-		 * Builds the {@link RestIceServerProvider}.
+		 * Builds the {@link BosonIceServerProvider}.
 		 *
-		 * @return a new fetcher instance
+		 * @return a new provider instance
 		 */
-		public RestIceServerProvider build() {
-			return new RestIceServerProvider(this);
+		public BosonIceServerProvider build() {
+			return new BosonIceServerProvider(this);
 		}
 	}
 }

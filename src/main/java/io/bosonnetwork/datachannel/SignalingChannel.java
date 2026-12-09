@@ -28,7 +28,7 @@ import java.util.function.BiConsumer;
 import io.bosonnetwork.Id;
 
 /**
- * Pluggable signaling transport SPI used by {@link PeerChannelManager} and {@link PeerChannel}
+ * Pluggable signaling transport SPI used by {@link DataChannelManager} and {@link DataChannel}
  * to exchange {@link SignalMessage}s between two Boson peers.
  *
  * <p>Implementations may carry signaling over Boson DHT subscriptions

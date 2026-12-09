@@ -38,6 +38,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 
+import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -54,8 +56,6 @@ import io.bosonnetwork.crypto.Hash;
 import io.bosonnetwork.crypto.Signature;
 import io.bosonnetwork.ice.CandidateType;
 import io.bosonnetwork.vertx.ContextualFuture;
-import io.vertx.core.Future;
-import io.vertx.core.Promise;
 
 /**
  * Reference {@link SignalingChannel} backed by Boson DHT encrypted mutable values and
@@ -563,7 +563,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		}
 
 		private boolean unacceptable(SignalMessage incoming) {
-			return baseSessionMessage != null && !Arrays.equals(baseSessionMessage.getSessionId(), incoming.getSessionId());
+			return baseSessionMessage != null && !Objects.equals(baseSessionMessage.getSessionId(), incoming.getSessionId());
 		}
 
 		private @Nullable SignalMessage mergeForSnapshot(SignalMessage incoming) {

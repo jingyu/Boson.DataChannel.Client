@@ -26,18 +26,18 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Callback listener receiving lifecycle transitions, peer-initiated streams, and unreliable
- * datagrams for a {@link PeerChannel}.
+ * datagrams for a {@link DataChannel}.
  *
  * <p>Callbacks are invoked on the channel's Vert.x event-loop context and must not block.
  */
-public interface PeerChannelListener {
+public interface DataChannelListener {
 	/**
 	 * Invoked whenever the channel transitions to a new {@link ChannelState}.
 	 *
 	 * @param channel the channel
 	 * @param state   the new state
 	 */
-	default void onStateChanged(PeerChannel channel, ChannelState state) {
+	default void onStateChanged(DataChannel channel, ChannelState state) {
 	}
 
 	/**
@@ -46,7 +46,7 @@ public interface PeerChannelListener {
 	 * @param channel the channel
 	 * @param stream  the newly opened stream
 	 */
-	default void onStream(PeerChannel channel, PeerStream stream) {
+	default void onStream(DataChannel channel, DataStream stream) {
 	}
 
 	/**
@@ -55,7 +55,7 @@ public interface PeerChannelListener {
 	 * @param channel  the channel
 	 * @param datagram received datagram payload bytes
 	 */
-	default void onDatagram(PeerChannel channel, byte[] datagram) {
+	default void onDatagram(DataChannel channel, byte[] datagram) {
 	}
 
 	/**
@@ -65,6 +65,6 @@ public interface PeerChannelListener {
 	 * @param channel the channel
 	 * @param cause   failure cause, or {@code null} for a clean close
 	 */
-	default void onClosed(PeerChannel channel, @Nullable Throwable cause) {
+	default void onClosed(DataChannel channel, @Nullable Throwable cause) {
 	}
 }

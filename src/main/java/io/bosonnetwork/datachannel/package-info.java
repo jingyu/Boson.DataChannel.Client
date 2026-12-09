@@ -25,16 +25,16 @@
  *
  * <p>Primary entry points:
  * <ul>
- *   <li>{@link io.bosonnetwork.datachannel.PeerChannelManager} -- manages signaling, incoming offers,
+ *   <li>{@link io.bosonnetwork.datachannel.DataChannelManager} -- manages signaling, incoming offers,
  *       glare resolution, and opening channels to remote peers.</li>
- *   <li>{@link io.bosonnetwork.datachannel.PeerChannel} -- an active ICE + QUIC peer connection
- *       providing multiplexed streams ({@link io.bosonnetwork.datachannel.PeerStream}) and unreliable
+ *   <li>{@link io.bosonnetwork.datachannel.DataChannel} -- an active ICE + QUIC peer connection
+ *       providing multiplexed streams ({@link io.bosonnetwork.datachannel.DataStream}) and unreliable
  *       QUIC datagrams.</li>
  *   <li>{@link io.bosonnetwork.datachannel.SignalingChannel} and
  *       {@link io.bosonnetwork.datachannel.DhtSignalingChannel} -- pluggable signaling SPI and
  *       DHT-subscription reference adapter using compact CBOR messages.</li>
  *   <li>{@link io.bosonnetwork.datachannel.IceServerProvider} and
- *       {@link io.bosonnetwork.datachannel.RestIceServerProvider} -- STUN/TURN server discovery via
+ *       {@link io.bosonnetwork.datachannel.BosonIceServerProvider} -- STUN/TURN server discovery via
  *       the super node's TURN REST credential endpoint.</li>
  * </ul>
  */
