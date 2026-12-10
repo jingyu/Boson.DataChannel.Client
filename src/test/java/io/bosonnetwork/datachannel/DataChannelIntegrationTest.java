@@ -62,6 +62,7 @@ import io.bosonnetwork.ice.CandidateType;
 import io.bosonnetwork.ice.SelectedPair;
 import io.bosonnetwork.ice.TransportType;
 import io.bosonnetwork.utils.StringUtils;
+import io.bosonnetwork.vertx.ContextualFuture;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -637,7 +638,7 @@ class DataChannelIntegrationTest {
 			// 3. Re-entrant close() inside s2 write completion callback must also succeed cleanly.
 			CompletableFuture<Void> reentrantClose = s2.write(new byte[32 * 1024], true)
 					.thenCompose(v -> {
-						assertEquals(0, aliceCh.trackedStreamCount().join(),
+						assertEquals(0, ContextualFuture.of(aliceCh.trackedStreamCount()).join(),
 								"Completed unidirectional streams must be evicted from streams map");
 						return aliceCh.close(0L, "reentrant-close");
 					});
@@ -1117,15 +1118,84 @@ class DataChannelIntegrationTest {
 			// Wait briefly so payload + FIN are already drained into DataStream.bufferedReads.
 			Thread.sleep(150);
 
-			// Submit an already-canceled read future directly into enqueueStreamRead (reproducing a
-			// cancel occurring while the context task is queued); the buffered payload must survive.
-			CompletableFuture<byte[]> canceled = new CompletableFuture<>();
+			// Cancel a read() future while its context task is queued behind a paused task;
+			// the buffered payload must survive and be delivered to the next read().
+			CountDownLatch contextPaused = new CountDownLatch(1);
+			CountDownLatch resumeContext = new CountDownLatch(1);
+			bobCh.runOnChannelContext(() -> {
+				contextPaused.countDown();
+				try {
+					resumeContext.await(5, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			});
+			assertTrue(contextPaused.await(5, TimeUnit.SECONDS));
+
+			CompletableFuture<byte[]> canceled = rx.read();
 			assertTrue(canceled.cancel(true));
-			bobCh.enqueueStreamRead(rx, canceled);
+			resumeContext.countDown();
 
 			byte[] got = readAllStream(rx).get(5, TimeUnit.SECONDS);
 			assertArrayEquals(payload, got,
 					"Canceling a buffered read() while queued must not discard buffered payload");
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void callerCancelOnLifecycleAndStreamFuturesDoesNotBreakChannel() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = new InMemorySignalingBus();
+		CompletableFuture<DataChannel> bobChFut = new CompletableFuture<>();
+		CompletableFuture<DataStream> bobStreamFut = new CompletableFuture<>();
+
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(loopbackConfig())
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(loopbackConfig())
+					.incomingHandler((from, offer) -> new DataChannelListener() {
+						@Override
+						public void onStream(DataChannel channel, DataStream stream) {
+							bobChFut.complete(channel);
+							bobStreamFut.complete(stream);
+						}
+					})
+					.build()) {
+
+			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
+			DataStream tx = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			tx.write("hello".getBytes(StandardCharsets.UTF_8), false).get(5, TimeUnit.SECONDS);
+
+			DataChannel bobCh = bobChFut.get(10, TimeUnit.SECONDS);
+			DataStream rx = bobStreamFut.get(10, TimeUnit.SECONDS);
+			assertArrayEquals("hello".getBytes(StandardCharsets.UTF_8), rx.read().get(5, TimeUnit.SECONDS));
+
+			// Canceling one caller's closeFuture() must not cancel another caller's closeFuture().
+			CompletableFuture<Void> canceledClose = aliceCh.closeFuture();
+			CompletableFuture<Void> observedClose = aliceCh.closeFuture();
+			assertTrue(canceledClose.cancel(true));
+			assertFalse(observedClose.isDone(), "Canceling one closeFuture() must not affect other callers");
+
+			// Canceling a pending read() must not prevent subsequent queued reads or FIN delivery.
+			CompletableFuture<byte[]> canceledRead = rx.read();
+			CompletableFuture<byte[]> liveRead = rx.read();
+			assertTrue(canceledRead.cancel(true));
+			tx.finish().get(5, TimeUnit.SECONDS);
+			assertNull(liveRead.get(5, TimeUnit.SECONDS),
+					"FIN must still complete subsequent pending readers after an earlier reader was canceled");
+
+			aliceCh.close(0L, "done").get(5, TimeUnit.SECONDS);
+			observedClose.get(5, TimeUnit.SECONDS);
+			bobCh.closeFuture().get(5, TimeUnit.SECONDS);
 
 			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
 			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
@@ -1805,17 +1875,44 @@ class DataChannelIntegrationTest {
 
 	private static CompletableFuture<byte[]> readAllStream(DataStream stream) {
 		ByteArrayOutputStream out = new ByteArrayOutputStream();
-		return readNext(stream, out);
+		CompletableFuture<byte[]> result = new CompletableFuture<>();
+		readNext(stream, out, result);
+		return result;
 	}
 
-	private static CompletableFuture<byte[]> readNext(DataStream stream, ByteArrayOutputStream out) {
-		return stream.read().thenCompose(chunk -> {
-			if (chunk == null) {
-				return CompletableFuture.completedFuture(out.toByteArray());
+	private static void readNext(DataStream stream, ByteArrayOutputStream out, CompletableFuture<byte[]> result) {
+		while (true) {
+			CompletableFuture<byte[]> next = stream.read();
+			if (!next.isDone()) {
+				next.whenComplete((chunk, err) -> {
+					if (err != null) {
+						result.completeExceptionally(err);
+						return;
+					}
+					if (chunk == null) {
+						result.complete(out.toByteArray());
+						return;
+					}
+					out.write(chunk, 0, chunk.length);
+					readNext(stream, out, result);
+				});
+				return;
 			}
-			out.write(chunk, 0, chunk.length);
-			return readNext(stream, out);
-		});
+			try {
+				byte[] chunk = next.join();
+				if (chunk == null) {
+					result.complete(out.toByteArray());
+					return;
+				}
+				out.write(chunk, 0, chunk.length);
+			} catch (CompletionException e) {
+				result.completeExceptionally(e.getCause() != null ? e.getCause() : e);
+				return;
+			} catch (Throwable t) {
+				result.completeExceptionally(t);
+				return;
+			}
+		}
 	}
 
 	private static byte[] sha256(byte[] data) {

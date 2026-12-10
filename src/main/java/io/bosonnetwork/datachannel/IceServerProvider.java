@@ -22,11 +22,12 @@
 
 package io.bosonnetwork.datachannel;
 
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+
+import io.bosonnetwork.vertx.ContextualFuture;
 
 /**
  * Asynchronous supplier of STUN and TURN servers for a single {@link DataChannel} session.
@@ -50,7 +51,7 @@ public interface IceServerProvider {
 	 * @return a no-server provider
 	 */
 	static IceServerProvider none() {
-		return () -> CompletableFuture.completedFuture(Collections.emptyList());
+		return () -> ContextualFuture.succeededFuture(Collections.emptyList());
 	}
 
 	/**
@@ -61,7 +62,7 @@ public interface IceServerProvider {
 	 */
 	static IceServerProvider of(List<IceServer> servers) {
 		Objects.requireNonNull(servers, "servers");
-		List<IceServer> copy = Collections.unmodifiableList(new ArrayList<>(servers));
-		return () -> CompletableFuture.completedFuture(copy);
+		List<IceServer> copy = List.copyOf(servers);
+		return () -> ContextualFuture.succeededFuture(copy);
 	}
 }

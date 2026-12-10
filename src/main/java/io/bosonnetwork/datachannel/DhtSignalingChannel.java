@@ -654,7 +654,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 											.build();
 								}
 
-								return Future.fromCompletionStage(node.storeValue(value)).compose(result -> {
+								return ContextualFuture.toVertxFuture(node.storeValue(value)).compose(result -> {
 									if (!result.isAnnounced()) {
 										return Future.failedFuture(new ChannelException(
 												ChannelException.ErrorCode.SIGNALING_ERROR,

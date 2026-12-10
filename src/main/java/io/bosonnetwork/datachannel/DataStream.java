@@ -27,7 +27,11 @@ import java.util.Deque;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 
+import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import org.jspecify.annotations.Nullable;
+
+import io.bosonnetwork.vertx.ContextualFuture;
 
 /**
  * A single QUIC bidirectional or unidirectional stream multiplexed over a {@link DataChannel}.
@@ -53,7 +57,7 @@ public final class DataStream {
 	// All mutable stream state below is owned exclusively by channel.context.
 	final Deque<PendingWrite> pendingWrites = new ArrayDeque<>();
 	final Deque<byte[]> bufferedReads = new ArrayDeque<>();
-	final Deque<CompletableFuture<byte @Nullable []>> pendingReaders = new ArrayDeque<>();
+	final Deque<Promise<byte @Nullable []>> pendingReaders = new ArrayDeque<>();
 	int bufferedReadBytes;
 	boolean nativeOpened;
 	boolean localFinQueued;
@@ -120,13 +124,12 @@ public final class DataStream {
 	public CompletableFuture<Void> write(byte[] data, boolean fin) {
 		Objects.requireNonNull(data, "data");
 		if (!isWritable()) {
-			return CompletableFuture.failedFuture(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
+			return ContextualFuture.failedFuture(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
 					"Stream " + id + " is receive-only"));
 		}
 		byte[] copy = data.length == 0 ? EMPTY : data.clone();
-		CompletableFuture<Void> future = new CompletableFuture<>();
-		channel.enqueueStreamWrite(this, copy, fin, future);
-		return future;
+		Future<Void> future = channel.enqueueStreamWrite(this, copy, fin);
+		return ContextualFuture.of(future);
 	}
 
 	/**
@@ -146,12 +149,10 @@ public final class DataStream {
 	 */
 	public CompletableFuture<byte @Nullable []> read() {
 		if (!isReadable()) {
-			return CompletableFuture.failedFuture(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
+			return ContextualFuture.failedFuture(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
 					"Stream " + id + " is send-only"));
 		}
-		CompletableFuture<byte @Nullable []> future = new CompletableFuture<>();
-		channel.enqueueStreamRead(this, future);
-		return future;
+		return ContextualFuture.of(channel.enqueueStreamRead(this));
 	}
 
 	/**
@@ -162,9 +163,7 @@ public final class DataStream {
 	 * @return a future completing once the reset frames have been queued and flushed
 	 */
 	public CompletableFuture<Void> reset(long errorCode) {
-		CompletableFuture<Void> future = new CompletableFuture<>();
-		channel.resetStream(this, errorCode, future);
-		return future;
+		return ContextualFuture.of(channel.resetStream(this, errorCode));
 	}
 
 	// ---- Internal helpers called exclusively on channel.context ---------------------------------
@@ -174,8 +173,8 @@ public final class DataStream {
 			return;
 		}
 		while (!pendingReaders.isEmpty()) {
-			CompletableFuture<byte @Nullable []> reader = pendingReaders.poll();
-			if (reader != null && reader.complete(chunk)) {
+			Promise<byte @Nullable []> reader = pendingReaders.poll();
+			if (reader != null && reader.tryComplete(chunk)) {
 				return;
 			}
 		}
@@ -184,7 +183,7 @@ public final class DataStream {
 	}
 
 	boolean hasActivePendingReaders() {
-		pendingReaders.removeIf(CompletableFuture::isDone);
+		pendingReaders.removeIf(reader -> reader.future().isComplete());
 		return !pendingReaders.isEmpty();
 	}
 
@@ -192,9 +191,9 @@ public final class DataStream {
 		remoteFinReceived = true;
 		if (bufferedReads.isEmpty()) {
 			while (!pendingReaders.isEmpty()) {
-				CompletableFuture<byte @Nullable []> reader = pendingReaders.poll();
+				Promise<byte @Nullable []> reader = pendingReaders.poll();
 				if (reader != null) {
-					reader.complete(null);
+					reader.tryComplete();
 				}
 			}
 		}
@@ -205,9 +204,9 @@ public final class DataStream {
 			readError = error;
 		}
 		while (!pendingReaders.isEmpty()) {
-			CompletableFuture<byte @Nullable []> reader = pendingReaders.poll();
+			Promise<byte @Nullable []> reader = pendingReaders.poll();
 			if (reader != null) {
-				reader.completeExceptionally(readError);
+				reader.tryFail(readError);
 			}
 		}
 	}
@@ -219,7 +218,7 @@ public final class DataStream {
 		while (!pendingWrites.isEmpty()) {
 			PendingWrite pw = pendingWrites.poll();
 			if (pw != null) {
-				pw.future.completeExceptionally(writeError);
+				pw.promise.tryFail(writeError);
 			}
 		}
 	}
@@ -247,12 +246,12 @@ public final class DataStream {
 		final byte[] data;
 		int offset;
 		final boolean fin;
-		final CompletableFuture<Void> future;
+		final Promise<Void> promise;
 
-		PendingWrite(byte[] data, boolean fin, CompletableFuture<Void> future) {
+		PendingWrite(byte[] data, boolean fin, Promise<Void> promise) {
 			this.data = data;
 			this.fin = fin;
-			this.future = future;
+			this.promise = promise;
 		}
 	}
 }

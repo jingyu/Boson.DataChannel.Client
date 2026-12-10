@@ -47,6 +47,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import io.vertx.core.Context;
 import io.vertx.core.Future;
@@ -55,6 +56,7 @@ import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.datagram.DatagramSocket;
 import io.vertx.core.datagram.DatagramSocketOptions;
+import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.net.NetClient;
 import io.vertx.core.net.NetClientOptions;
 import io.vertx.core.net.NetSocket;
@@ -97,6 +99,7 @@ import io.bosonnetwork.quiche.Shutdown;
 import io.bosonnetwork.quiche.StreamResult;
 import io.bosonnetwork.quiche.TlsConfig;
 import io.bosonnetwork.utils.MonotonicClock;
+import io.bosonnetwork.vertx.ContextualFuture;
 
 /**
  * End-to-end encrypted peer-to-peer QUIC-over-ICE data channel between two Boson peers.
@@ -163,8 +166,8 @@ public final class DataChannel implements AutoCloseable {
 	private volatile @Nullable SelectedPair selectedPair;
 	private volatile long cachedMaxDatagramSize = -1L;
 
-	private final CompletableFuture<DataChannel> readyFuture = new CompletableFuture<>();
-	private final CompletableFuture<Void> closeFuture = new CompletableFuture<>();
+	private final Promise<DataChannel> readyPromise;
+	private final Promise<Void> closePromise;
 
 	private @Nullable IceAgent iceAgent;
 	private int iceStreamId = -1;
@@ -215,6 +218,8 @@ public final class DataChannel implements AutoCloseable {
 				@Nullable Consumer<DataChannel> onTerminateCallback) throws ChannelException {
 		this.vertx = Objects.requireNonNull(vertx, "vertx");
 		this.context = vertx.getOrCreateContext();
+		this.readyPromise = promise();
+		this.closePromise = promise();
 		this.deviceIdentity = Objects.requireNonNull(deviceIdentity, "deviceIdentity");
 		this.remotePeerId = Objects.requireNonNull(remotePeerId, "remotePeerId");
 		this.sessionId = sessionId;
@@ -295,7 +300,11 @@ public final class DataChannel implements AutoCloseable {
 	 * @return readiness future
 	 */
 	public CompletableFuture<DataChannel> ready() {
-		return readyFuture;
+		return ContextualFuture.of(readyPromise.future().map(Function.identity()));
+	}
+
+	Future<DataChannel> readyFuture() {
+		return readyPromise.future();
 	}
 
 	/**
@@ -305,7 +314,7 @@ public final class DataChannel implements AutoCloseable {
 	 * @return close completion future
 	 */
 	public CompletableFuture<Void> closeFuture() {
-		return closeFuture;
+		return ContextualFuture.of(closePromise.future().mapEmpty());
 	}
 
 	/**
@@ -322,10 +331,10 @@ public final class DataChannel implements AutoCloseable {
 		return tieBreaker;
 	}
 
-	CompletableFuture<Integer> trackedStreamCount() {
-		CompletableFuture<Integer> fut = new CompletableFuture<>();
-		runOnChannelContext(() -> fut.complete(streams.size()));
-		return fut;
+	Future<Integer> trackedStreamCount() {
+		Promise<Integer> promise = promise();
+		runOnChannelContext(() -> promise.tryComplete(streams.size()));
+		return promise.future();
 	}
 
 	// ---- Public stream, datagram, and close operations ------------------------------------------
@@ -336,7 +345,7 @@ public final class DataChannel implements AutoCloseable {
 	 * @return a future completing with the new {@link DataStream}
 	 */
 	public CompletableFuture<DataStream> openStream() {
-		return openStreamInternal(true);
+		return ContextualFuture.of(openStreamInternal(true));
 	}
 
 	/**
@@ -345,21 +354,21 @@ public final class DataChannel implements AutoCloseable {
 	 * @return a future completing with the new {@link DataStream}
 	 */
 	public CompletableFuture<DataStream> openUnidirectionalStream() {
-		return openStreamInternal(false);
+		return ContextualFuture.of(openStreamInternal(false));
 	}
 
-	private CompletableFuture<DataStream> openStreamInternal(boolean bidirectional) {
-		CompletableFuture<DataStream> future = new CompletableFuture<>();
+	private Future<DataStream> openStreamInternal(boolean bidirectional) {
+		Promise<DataStream> promise = promise();
 		runOnChannelContext(() -> {
 			Connection conn = quicConn;
 			if (state != ChannelState.CONNECTED || conn == null || conn.isClosed() || conn.isDraining()) {
-				future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.CLOSED,
+				promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
 						"Channel is not connected (state=" + state + ")"));
 				return;
 			}
 			long left = bidirectional ? conn.peerStreamsLeftBidi() : conn.peerStreamsLeftUni();
 			if (left <= 0) {
-				future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
+				promise.tryFail(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
 						"Peer stream concurrency limit reached"));
 				return;
 			}
@@ -370,10 +379,10 @@ public final class DataChannel implements AutoCloseable {
 				conn.streamPriority(id, 127, false);
 			} catch (QuicheException e) {
 				if (e.error() == QuicheError.STREAM_LIMIT) {
-					future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
+					promise.tryFail(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
 							"Peer stream concurrency limit reached", e));
 				} else {
-					future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
+					promise.tryFail(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
 							"Failed to open QUIC stream: " + e.getMessage(), e));
 				}
 				return;
@@ -386,9 +395,9 @@ public final class DataChannel implements AutoCloseable {
 			DataStream stream = new DataStream(this, id, bidirectional, true);
 			stream.nativeOpened = true;
 			streams.put(id, stream);
-			future.complete(stream);
+			promise.tryComplete(stream);
 		});
-		return future;
+		return promise.future();
 	}
 
 	/**
@@ -400,30 +409,30 @@ public final class DataChannel implements AutoCloseable {
 	public CompletableFuture<Void> sendDatagram(byte[] datagram) {
 		Objects.requireNonNull(datagram, "datagram");
 		byte[] copy = datagram.clone();
-		CompletableFuture<Void> future = new CompletableFuture<>();
+		Promise<Void> promise = promise();
 		runOnChannelContext(() -> {
 			Connection conn = quicConn;
 			if (state != ChannelState.CONNECTED || conn == null || conn.isClosed() || conn.isDraining()) {
-				future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.CLOSED,
+				promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
 						"Channel is not connected"));
 				return;
 			}
 			long maxLen = conn.dgramMaxWritableLen();
 			cachedMaxDatagramSize = maxLen;
 			if (maxLen < 0) {
-				future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.DATAGRAM_TOO_LARGE,
+				promise.tryFail(new ChannelException(ChannelException.ErrorCode.DATAGRAM_TOO_LARGE,
 						"QUIC DATAGRAM extension is not available on this connection"));
 				return;
 			}
 			if (copy.length > maxLen) {
-				future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.DATAGRAM_TOO_LARGE,
+				promise.tryFail(new ChannelException(ChannelException.ErrorCode.DATAGRAM_TOO_LARGE,
 						"Datagram length " + copy.length + " exceeds max writable size " + maxLen));
 				return;
 			}
 			try {
 				streamScratchBuf.clear();
 				if (copy.length > streamScratchBuf.capacity()) {
-					future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.DATAGRAM_TOO_LARGE,
+					promise.tryFail(new ChannelException(ChannelException.ErrorCode.DATAGRAM_TOO_LARGE,
 							"Datagram length exceeds buffer capacity"));
 					return;
 				}
@@ -431,23 +440,23 @@ public final class DataChannel implements AutoCloseable {
 				streamScratchBuf.flip();
 				int sent = conn.dgramSend(streamScratchBuf);
 				if (sent < 0) {
-					future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
+					promise.tryFail(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
 							"QUIC datagram send queue is full"));
 					return;
 				}
 				driveQuicSend();
-				future.complete(null);
+				promise.tryComplete();
 			} catch (QuicheException e) {
 				if (e.error() == QuicheError.BUFFER_TOO_SHORT) {
-					future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.DATAGRAM_TOO_LARGE,
+					promise.tryFail(new ChannelException(ChannelException.ErrorCode.DATAGRAM_TOO_LARGE,
 							"Datagram exceeds path MTU: " + e.getMessage(), e));
 				} else {
-					future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
+					promise.tryFail(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
 							"Failed to send datagram: " + e.getMessage(), e));
 				}
 			}
 		});
-		return future;
+		return ContextualFuture.of(promise);
 	}
 
 	/**
@@ -468,9 +477,13 @@ public final class DataChannel implements AutoCloseable {
 	 * @return a future completing once teardown finishes
 	 */
 	public CompletableFuture<Void> close(long applicationErrorCode, String reason) {
+		return ContextualFuture.of(closeInternal(applicationErrorCode, reason).mapEmpty());
+	}
+
+	Future<Void> closeInternal(long applicationErrorCode, String reason) {
 		Objects.requireNonNull(reason, "reason");
 		runOnChannelContext(() -> initiateGracefulClose(applicationErrorCode, reason, null, false));
-		return closeFuture;
+		return closePromise.future();
 	}
 
 	// Called by DataChannelManager when this offer yields to a winning simultaneous remote offer.
@@ -489,7 +502,7 @@ public final class DataChannel implements AutoCloseable {
 		silentYield = true;
 		disposed = true;
 		state = ChannelState.CLOSED;
-		closeFuture.complete(null);
+		closePromise.tryComplete();
 	}
 
 	// ---- Lifecycle startup & signaling entrypoints (package-private, called by Manager) ----------
@@ -650,22 +663,23 @@ public final class DataChannel implements AutoCloseable {
 	}
 
 	private void prepareAndStartGatheringWithRemoteCreds(@Nullable IceCredentials initialRemoteCreds) {
-		CompletableFuture<List<IceServer>> serversFuture;
+		Future<List<IceServer>> serversFuture;
 		try {
-			serversFuture = Objects.requireNonNull(iceServerProvider.getIceServers(),
-					"iceServerProvider returned null");
+			CompletableFuture<List<IceServer>> stage = Objects.requireNonNull(
+					iceServerProvider.getIceServers(), "iceServerProvider returned null");
+			serversFuture = ContextualFuture.toVertxFuture(stage);
 		} catch (RuntimeException e) {
 			failChannel(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
 					"Failed to fetch ICE servers: " + e.getMessage(), e));
 			return;
 		}
 
-		serversFuture.whenComplete((servers, err) -> runOnChannelContext(() -> {
+		serversFuture.andThen(ar -> runOnChannelContext(() -> {
 			if (disposed || state == ChannelState.CLOSING || isClosed()) {
 				return;
 			}
-			if (err != null) {
-				Throwable cause = unwrapCompletionException(err);
+			if (ar.failed()) {
+				Throwable cause = unwrapCompletionException(ar.cause());
 				if (cause instanceof ChannelException) {
 					failChannel(cause);
 				} else {
@@ -674,6 +688,7 @@ public final class DataChannel implements AutoCloseable {
 				}
 				return;
 			}
+			List<IceServer> servers = ar.result();
 			List<IceServer> serverList = servers == null ? Collections.emptyList() : servers;
 			resolveIceServersAndBindSockets(serverList, initialRemoteCreds);
 		}));
@@ -806,20 +821,20 @@ public final class DataChannel implements AutoCloseable {
 	}
 
 	private Future<InetSocketAddress> bindUdpSocket(InetAddress ip) {
-		Promise<InetSocketAddress> promise = Promise.promise();
+		Promise<InetSocketAddress> promise = promise();
 		DatagramSocketOptions opts = new DatagramSocketOptions()
 				.setIpV6(ip instanceof Inet6Address);
 		DatagramSocket socket = vertx.createDatagramSocket(opts);
 		socket.listen(0, ip.getHostAddress()).onComplete(ar -> {
 			if (ar.failed()) {
 				socket.close();
-				promise.fail(ar.cause());
+				promise.tryFail(ar.cause());
 				return;
 			}
 			InetSocketAddress localAddr = toInetSocketAddress(socket.localAddress());
 			if (disposed || state == ChannelState.CLOSING || isClosed()) {
 				socket.close();
-				promise.fail(new ChannelException(ChannelException.ErrorCode.CLOSED, "Channel closed during bind"));
+				promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED, "Channel closed during bind"));
 				return;
 			}
 			udpSockets.put(localAddr, socket);
@@ -827,7 +842,7 @@ public final class DataChannel implements AutoCloseable {
 				InetSocketAddress from = toInetSocketAddress(packet.sender());
 				onSocketRecv(TransportType.UDP, from, localAddr, packet.data());
 			});
-			promise.complete(localAddr);
+			promise.tryComplete(localAddr);
 		});
 		return promise.future();
 	}
@@ -1450,7 +1465,7 @@ public final class DataChannel implements AutoCloseable {
 		armKeepaliveTimer();
 
 		transitionTo(ChannelState.CONNECTED);
-		readyFuture.complete(this);
+		readyPromise.tryComplete(this);
 	}
 
 	private void drainIncomingDatagrams(Connection conn) {
@@ -1605,7 +1620,7 @@ public final class DataChannel implements AutoCloseable {
 					streamsWithPendingWrites.remove(stream.getId());
 				}
 				maybeEvictStream(stream);
-				entry.future.complete(null);
+				entry.promise.tryComplete();
 			} else if (written == 0) {
 				// Guard against unexpected zero-progress return on non-empty write.
 				break;
@@ -1774,43 +1789,47 @@ public final class DataChannel implements AutoCloseable {
 
 	// ---- Stream operations invoked from DataStream ----------------------------------------------
 
-	void enqueueStreamWrite(DataStream stream, byte[] data, boolean fin, CompletableFuture<Void> future) {
+	Future<Void> enqueueStreamWrite(DataStream stream, byte[] data, boolean fin) {
+		Promise<Void> promise = promise();
 		runOnChannelContext(() -> {
 			Connection conn = quicConn;
 			if (state != ChannelState.CONNECTED || conn == null || conn.isClosed() || conn.isDraining()) {
-				future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.CLOSED,
+				promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
 						"Channel is closed"));
 				return;
 			}
 			if (stream.writeError != null) {
-				future.completeExceptionally(stream.writeError);
+				promise.tryFail(stream.writeError);
 				return;
 			}
 			if (stream.localFinQueued || stream.localFinSent) {
-				future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.CLOSED,
+				promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
 						"Stream " + stream.getId() + " write direction already finished"));
 				return;
 			}
 			if (fin) {
 				stream.localFinQueued = true;
 			}
-			stream.pendingWrites.add(new DataStream.PendingWrite(data, fin, future));
+			stream.pendingWrites.add(new DataStream.PendingWrite(data, fin, promise));
 			streamsWithPendingWrites.add(stream.getId());
 			flushStreamWrites(conn, stream);
 			driveQuicSend();
 		});
+
+		return promise.future();
 	}
 
-	void enqueueStreamRead(DataStream stream, CompletableFuture<byte @Nullable []> future) {
+	Future<byte @Nullable []> enqueueStreamRead(DataStream stream) {
+		Promise<byte @Nullable []> promise = promise();
 		runOnChannelContext(() -> {
-			if (future.isDone()) {
+			if (promise.future().isComplete()) {
 				return;
 			}
 			byte[] buffered = stream.bufferedReads.pollFirst();
 			if (buffered != null) {
 				stream.bufferedReadBytes -= buffered.length;
 				boolean evicted = maybeEvictStream(stream);
-				if (!future.complete(buffered)) {
+				if (!promise.tryComplete(buffered)) {
 					stream.bufferedReads.addFirst(buffered);
 					stream.bufferedReadBytes += buffered.length;
 					if (evicted && !disposed) {
@@ -1827,29 +1846,30 @@ public final class DataChannel implements AutoCloseable {
 			}
 			if (stream.readError != null) {
 				maybeEvictStream(stream);
-				future.completeExceptionally(stream.readError);
+				promise.tryFail(stream.readError);
 				return;
 			}
 			if (stream.remoteFinReceived) {
 				maybeEvictStream(stream);
-				future.complete(null);
+				promise.tryComplete();
 				return;
 			}
 			if (disposed || isClosed()) {
-				future.completeExceptionally(new ChannelException(ChannelException.ErrorCode.CLOSED,
-						"Channel is closed"));
+				promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED, "Channel is closed"));
 				return;
 			}
-			stream.pendingReaders.add(future);
+			stream.pendingReaders.add(promise);
 			Connection conn = quicConn;
 			if (conn != null && state == ChannelState.CONNECTED) {
 				drainStreamRead(conn, stream);
 				driveQuicSend();
 			}
 		});
+		return promise.future();
 	}
 
-	void resetStream(DataStream stream, long errorCode, CompletableFuture<Void> future) {
+	Future<Void> resetStream(DataStream stream, long errorCode) {
+		Promise<Void> promise = promise();
 		runOnChannelContext(() -> {
 			Connection conn = quicConn;
 			if (conn != null && !disposed && !conn.isClosed() && !conn.isDraining()) {
@@ -1873,8 +1893,9 @@ public final class DataChannel implements AutoCloseable {
 			stream.failAll(new ChannelException(ChannelException.ErrorCode.STREAM_RESET, errorCode,
 					"Stream " + stream.getId() + " reset locally (code=" + errorCode + ")", null));
 			maybeEvictStream(stream);
-			future.complete(null);
+			promise.tryComplete();
 		});
+		return promise.future();
 	}
 
 	// ---- Timers & teardown ----------------------------------------------------------------------
@@ -2053,11 +2074,9 @@ public final class DataChannel implements AutoCloseable {
 			transitionTo(finalState);
 		}
 
-		if (!readyFuture.isDone()) {
-			readyFuture.completeExceptionally(cause != null ? cause
-					: new ChannelException(ChannelException.ErrorCode.CLOSED, "Channel closed before connecting"));
-		}
-		closeFuture.complete(null);
+		readyPromise.tryFail(cause != null ? cause
+				: new ChannelException(ChannelException.ErrorCode.CLOSED, "Channel closed before connecting"));
+		closePromise.tryComplete();
 
 		if (onTerminateCallback != null) {
 			try {
@@ -2092,7 +2111,11 @@ public final class DataChannel implements AutoCloseable {
 		}
 	}
 
-	private void runOnChannelContext(Runnable action) {
+	private <T extends @Nullable Object> Promise<T> promise() {
+		return context instanceof ContextInternal ci ? ci.promise() : Promise.promise();
+	}
+
+	void runOnChannelContext(Runnable action) {
 		if (Vertx.currentContext() == context) {
 			action.run();
 		} else {

@@ -37,7 +37,11 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
+import io.vertx.core.Context;
+import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import io.vertx.core.internal.ContextInternal;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -45,6 +49,7 @@ import org.slf4j.LoggerFactory;
 import io.bosonnetwork.Id;
 import io.bosonnetwork.crypto.CryptoIdentity;
 import io.bosonnetwork.crypto.Signature;
+import io.bosonnetwork.vertx.ContextualFuture;
 
 /**
  * Coordinates outbound and inbound {@link DataChannel} sessions over a {@link SignalingChannel},
@@ -127,19 +132,18 @@ public final class DataChannelManager implements AutoCloseable {
 		Objects.requireNonNull(remotePeerId, "remotePeerId");
 		Objects.requireNonNull(listener, "listener");
 		if (closed) {
-			return CompletableFuture.failedFuture(
+			return ContextualFuture.failedFuture(
 					new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
 		}
 
-		CompletableFuture<DataChannel> result = new CompletableFuture<>();
-		PendingOutbound pending = new PendingOutbound(remotePeerId, listener, result);
+		Promise<DataChannel> promise = promise();
+		PendingOutbound pending = new PendingOutbound(remotePeerId, listener, promise);
 
 		boolean startNow;
 		synchronized (negotiationLock) {
 			if (closed) {
-				result.completeExceptionally(
+				return ContextualFuture.failedFuture(
 						new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
-				return result;
 			}
 			PeerNegotiationState state = negotiationsByPeer.computeIfAbsent(
 					remotePeerId, k -> new PeerNegotiationState());
@@ -153,7 +157,7 @@ public final class DataChannelManager implements AutoCloseable {
 		if (startNow) {
 			driveOutboundNegotiation(remotePeerId, pending);
 		}
-		return result;
+		return ContextualFuture.of(promise);
 	}
 
 	private void driveOutboundNegotiation(Id remotePeerId, PendingOutbound first) {
@@ -205,8 +209,7 @@ public final class DataChannelManager implements AutoCloseable {
 	private boolean startSingleOutbound(PendingOutbound pending) {
 		if (closed) {
 			if (pending.claimed.compareAndSet(false, true)) {
-				pending.result.completeExceptionally(
-						new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
+				pending.result.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
 			}
 			return false;
 		}
@@ -231,8 +234,7 @@ public final class DataChannelManager implements AutoCloseable {
 				if (closed) {
 					created.disposeUnusedSilently();
 					if (pending.claimed.compareAndSet(false, true)) {
-						pending.result.completeExceptionally(
-								new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
+						pending.result.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
 					}
 					return false;
 				}
@@ -252,22 +254,21 @@ public final class DataChannelManager implements AutoCloseable {
 				channelsBySession.remove(sessionId, created);
 				created.disposeUnusedSilently();
 				if (pending.claimed.compareAndSet(false, true)) {
-					pending.result.completeExceptionally(
-							new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
+					pending.result.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
 				}
 				return false;
 			}
 
-			created.ready().whenComplete((ch, err) -> {
+			created.readyFuture().onComplete(ar -> {
 				if (!pending.claimed.compareAndSet(false, true)) {
 					// Glare handler has already claimed result and chained the replacement answerer channel.
 					return;
 				}
 				try {
-					if (err != null) {
-						pending.result.completeExceptionally(err);
+					if (ar.failed()) {
+						pending.result.tryFail(ar.cause());
 					} else {
-						pending.result.complete(ch);
+						pending.result.tryComplete(ar.result());
 					}
 				} finally {
 					finishPendingOutbound(pending);
@@ -282,7 +283,7 @@ public final class DataChannelManager implements AutoCloseable {
 				channel.disposeUnusedSilently();
 			}
 			if (pending.claimed.compareAndSet(false, true)) {
-				pending.result.completeExceptionally(t);
+				pending.result.tryFail(t);
 			}
 			if (t instanceof Error) {
 				synchronized (negotiationLock) {
@@ -443,7 +444,7 @@ public final class DataChannelManager implements AutoCloseable {
 					answerer = acceptOfferWithListener(fromPeerId, sessionId, offer, outbound.listener);
 				} catch (ChannelException | RuntimeException e) {
 					try {
-						outbound.result.completeExceptionally(e);
+						outbound.result.tryFail(e);
 					} finally {
 						finishPendingOutbound(outbound);
 					}
@@ -451,19 +452,18 @@ public final class DataChannelManager implements AutoCloseable {
 				}
 				if (answerer == null) {
 					try {
-						outbound.result.completeExceptionally(
-								new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
+						outbound.result.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
 					} finally {
 						finishPendingOutbound(outbound);
 					}
 					return;
 				}
-				answerer.ready().whenComplete((ch, err) -> {
+				answerer.readyFuture().onComplete(ar -> {
 					try {
-						if (err != null) {
-							outbound.result.completeExceptionally(err);
+						if (ar.failed()) {
+							outbound.result.tryFail(ar.cause());
 						} else {
-							outbound.result.complete(ch);
+							outbound.result.tryComplete(ar.result());
 						}
 					} finally {
 						finishPendingOutbound(outbound);
@@ -622,7 +622,7 @@ public final class DataChannelManager implements AutoCloseable {
 			return false;
 		}
 		if (answerer != null) {
-			answerer.ready().whenComplete((ch, err) -> finishInboundNegotiation(fromPeerId));
+			answerer.readyFuture().onComplete(ar -> finishInboundNegotiation(fromPeerId));
 			return true;
 		}
 		return false;
@@ -868,12 +868,11 @@ public final class DataChannelManager implements AutoCloseable {
 			negotiationsByPeer.clear();
 		}
 		for (PendingOutbound pending : queuedOutbounds) {
-			pending.result.completeExceptionally(
-					new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
+			pending.result.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
 		}
-		List<CompletableFuture<Void>> futures = new ArrayList<>();
+		List<Future<Void>> futures = new ArrayList<>();
 		for (DataChannel ch : new ArrayList<>(channelsBySession.values())) {
-			futures.add(ch.close(0L, "manager closed"));
+			futures.add(ch.closeInternal(0L, "manager closed"));
 		}
 		if (ownedIceServerProvider && iceServerProvider instanceof AutoCloseable provider) {
 			try {
@@ -882,7 +881,8 @@ public final class DataChannelManager implements AutoCloseable {
 				log.debug("Error closing owned ICE server provider: {}", e.getMessage());
 			}
 		}
-		return CompletableFuture.allOf(futures.toArray(new CompletableFuture<?>[0]));
+		Future<Void> future = Future.join(futures).mapEmpty();
+		return ContextualFuture.of(future);
 	}
 
 	@Override
@@ -932,14 +932,19 @@ public final class DataChannelManager implements AutoCloseable {
 		}
 	}
 
+	private static <T extends @Nullable Object> Promise<T> promise() {
+		Context ctx = Vertx.currentContext();
+		return ctx instanceof ContextInternal ci ? ci.promise() : Promise.promise();
+	}
+
 	private static final class PendingOutbound {
 		final Id remotePeerId;
 		final DataChannelListener listener;
-		final CompletableFuture<DataChannel> result;
+		final Promise<DataChannel> result;
 		volatile @Nullable DataChannel channel;
 		final AtomicBoolean claimed = new AtomicBoolean();
 
-		PendingOutbound(Id remotePeerId, DataChannelListener listener, CompletableFuture<DataChannel> result) {
+		PendingOutbound(Id remotePeerId, DataChannelListener listener, Promise<DataChannel> result) {
 			this.remotePeerId = remotePeerId;
 			this.listener = listener;
 			this.result = result;
