@@ -1072,6 +1072,7 @@ class DataChannelIntegrationTest {
 
 			releaseHandler.countDown();
 			t1.get(5, TimeUnit.SECONDS);
+			awaitManagerContext(bobMgr);
 
 			assertEquals(1, handlerCalls.get(),
 					"Concurrent duplicate OFFERs for the same session must invoke incomingHandler only once");
@@ -1500,8 +1501,9 @@ class DataChannelIntegrationTest {
 		Arrays.fill(fp, (byte) 0x44);
 
 		CountDownLatch offer2InHandler = new CountDownLatch(1);
-		CountDownLatch releaseOffer2Handler = new CountDownLatch(1);
 		AtomicInteger offer2ClosedCallbacks = new AtomicInteger();
+		AtomicReference<DataChannelManager> bobMgrRef = new AtomicReference<>();
+		AtomicReference<CompletableFuture<DataChannel>> bobOutboundRef = new AtomicReference<>();
 
 		try (DataChannelManager bobMgr = DataChannelManager.builder(vertx, manualSig)
 				.userId(bob.getId())
@@ -1509,12 +1511,11 @@ class DataChannelIntegrationTest {
 				.config(loopbackConfig())
 				.incomingHandler((from, offer) -> {
 					if (Objects.equals(sid2, offer.getSessionId())) {
+						// Deliver CLOSE(sid2) re-entrantly and queue an outbound open while offer2 is admitting.
+						bobSinks.get(0).accept(alice.getId(),
+								SignalMessage.builder(SignalType.CLOSE, sid2).reasonCode(0).build());
+						bobOutboundRef.set(bobMgrRef.get().openChannel(alice.getId(), new DataChannelListener() {}));
 						offer2InHandler.countDown();
-						try {
-							releaseOffer2Handler.await(5, TimeUnit.SECONDS);
-						} catch (InterruptedException e) {
-							Thread.currentThread().interrupt();
-						}
 						return new DataChannelListener() {
 							@Override
 							public void onClosed(DataChannel channel, Throwable cause) {
@@ -1525,6 +1526,7 @@ class DataChannelIntegrationTest {
 					return new DataChannelListener() {};
 				})
 				.build()) {
+			bobMgrRef.set(bobMgr);
 
 			BiConsumer<Id, SignalMessage> sink = bobSinks.get(0);
 			SignalMessage offer1 = SignalMessage.builder(SignalType.OFFER, sid1)
@@ -1542,20 +1544,13 @@ class DataChannelIntegrationTest {
 
 			// Admit offer1, queue offer2 behind it, then cancel offer1 so offer2 is promoted.
 			sink.accept(alice.getId(), offer1);
+			awaitManagerContext(bobMgr);
 			assertEquals(1, bobMgr.getActiveChannels().size());
 			sink.accept(alice.getId(), offer2);
+			awaitManagerContext(bobMgr);
 
-			// Deliver CLOSE(sid1) asynchronously so offer2's blocking incomingHandler runs off the test thread.
-			CompletableFuture<Void> close1 = CompletableFuture.runAsync(() ->
-					sink.accept(alice.getId(), SignalMessage.builder(SignalType.CLOSE, sid1).reasonCode(0).build()));
+			sink.accept(alice.getId(), SignalMessage.builder(SignalType.CLOSE, sid1).reasonCode(0).build());
 			assertTrue(offer2InHandler.await(5, TimeUnit.SECONDS), "offer2 must be promoted when offer1 closes");
-
-			// While offer2 is inside incomingHandler, deliver CLOSE(sid2) and queue an outbound open.
-			sink.accept(alice.getId(), SignalMessage.builder(SignalType.CLOSE, sid2).reasonCode(0).build());
-			CompletableFuture<DataChannel> bobOutbound = bobMgr.openChannel(alice.getId(), new DataChannelListener() {});
-
-			releaseOffer2Handler.countDown();
-			close1.get(5, TimeUnit.SECONDS);
 
 			// offer2 must have been canceled without creating a channel, and bobOutbound must start promptly.
 			assertTrue(bobSentOutboundOffer.await(5, TimeUnit.SECONDS),
@@ -1563,7 +1558,7 @@ class DataChannelIntegrationTest {
 			assertEquals(0, offer2ClosedCallbacks.get(), "Canceled promoted offer must not start an answerer");
 
 			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
-			assertThrows(CompletionException.class, bobOutbound::join);
+			assertThrows(CompletionException.class, () -> bobOutboundRef.get().join());
 		}
 
 		// 2. Synchronous throw from signaling.send() during rejection must still release inbound reservation.
@@ -1604,6 +1599,7 @@ class DataChannelIntegrationTest {
 
 			// Rejection send throws synchronously, yet inbound reservation must be released.
 			rejectSinks.get(0).accept(alice.getId(), offer3);
+			awaitManagerContext(bobMgr);
 
 			CompletableFuture<DataChannel> outbound = bobMgr.openChannel(alice.getId(), new DataChannelListener() {});
 			assertTrue(outboundStartedAfterRejectThrow.await(5, TimeUnit.SECONDS),
@@ -1872,6 +1868,12 @@ class DataChannelIntegrationTest {
 	}
 
 	// ---- Test helpers ---------------------------------------------------------------------------
+
+	private static void awaitManagerContext(DataChannelManager manager) throws InterruptedException {
+		CountDownLatch drained = new CountDownLatch(1);
+		manager.runOnContext(drained::countDown);
+		assertTrue(drained.await(5, TimeUnit.SECONDS), "Timed out waiting for DataChannelManager context");
+	}
 
 	private static CompletableFuture<byte[]> readAllStream(DataStream stream) {
 		ByteArrayOutputStream out = new ByteArrayOutputStream();
