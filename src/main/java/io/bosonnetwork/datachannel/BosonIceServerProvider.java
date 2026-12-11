@@ -172,32 +172,32 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 					res.exceptionHandler(ignored -> {});
 					res.body().onComplete(ignored -> {});
 					return nextToken().compose(fresh -> sendRequest(fresh)
-							.compose(BosonIceServerProvider::readAndParseResponse));
+							.compose(this::readAndParseResponse));
 				}))
 				.recover(err -> {
 					if (err instanceof ChannelException) {
-						return Future.failedFuture(err);
+						return context.failedFuture(err);
 					}
-					return Future.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
+					return context.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
 							"TURN credential request failed: " + err.getMessage(), err));
 				})));
 	}
 
 	private Future<String> nextToken() {
 		if (closed) {
-			return Future.failedFuture(
+			return context.failedFuture(
 					new ChannelException(ChannelException.ErrorCode.CLOSED, "BosonIceServerProvider is closed"));
 		}
 		return tokenSource.token().transform(ar -> ar.succeeded()
-				? Future.succeededFuture(ar.result())
-				: Future.failedFuture(new ChannelException(
+				? context.succeededFuture(ar.result())
+				: context.failedFuture(new ChannelException(
 						ChannelException.ErrorCode.TURN_ERROR,
 						"Failed to obtain TURN access token: " + ar.cause().getMessage(), ar.cause())));
 	}
 
 	private Future<HttpClientResponse> sendRequest(String accessToken) {
 		if (closed) {
-			return Future.failedFuture(
+			return context.failedFuture(
 					new ChannelException(ChannelException.ErrorCode.CLOSED, "BosonIceServerProvider is closed"));
 		}
 
@@ -214,14 +214,14 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 		return httpClient.request(request).compose(HttpClientRequest::send);
 	}
 
-	private static Future<List<IceServer>> readAndParseResponse(HttpClientResponse res) {
+	private Future<List<IceServer>> readAndParseResponse(HttpClientResponse res) {
 		String contentLengthHeader = res.getHeader("Content-Length");
 		if (contentLengthHeader != null) {
 			try {
 				if (Long.parseLong(contentLengthHeader.trim()) > MAX_RESPONSE_BYTES) {
 					res.exceptionHandler(ignored -> {});
 					res.request().reset();
-					return Future.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
+					return context.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
 							"TURN credential response exceeded maximum size (" + MAX_RESPONSE_BYTES + " bytes)"));
 				}
 			} catch (NumberFormatException ignored) {
@@ -229,7 +229,7 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 			}
 		}
 
-		Promise<Buffer> bodyPromise = Promise.promise();
+		Promise<Buffer> bodyPromise = context.promise();
 		Buffer acc = Buffer.buffer();
 		res.handler(chunk -> {
 			if (bodyPromise.future().isComplete()) {
@@ -249,9 +249,9 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 		return bodyPromise.future().compose(body -> parseResponse(res.statusCode(), body));
 	}
 
-	private static Future<List<IceServer>> parseResponse(int statusCode, Buffer body) {
+	private Future<List<IceServer>> parseResponse(int statusCode, Buffer body) {
 		if (body.length() > MAX_RESPONSE_BYTES) {
-			return Future.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
+			return context.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
 					"TURN credential response exceeded maximum size (" + MAX_RESPONSE_BYTES + " bytes)"));
 		}
 		if (statusCode < 200 || statusCode >= 300) {
@@ -259,7 +259,7 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 			if (text.length() > MAX_ERROR_SNIPPET_CHARS) {
 				text = text.substring(0, MAX_ERROR_SNIPPET_CHARS) + "...";
 			}
-			return Future.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
+			return context.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
 					"TURN credential endpoint returned HTTP " + statusCode
 							+ (text.isEmpty() ? "" : ": " + text)));
 		}
@@ -270,7 +270,7 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 			String password = json.getString("password");
 			JsonArray uris = json.getJsonArray("uris");
 			if (uris == null || uris.isEmpty()) {
-				return Future.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
+				return context.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
 						"TURN credential response missing 'uris' array"));
 			}
 
@@ -289,12 +289,12 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 			}
 
 			if (servers.isEmpty()) {
-				return Future.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
+				return context.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
 						"TURN credential response contained no supported stun/turn URIs"));
 			}
-			return Future.succeededFuture(Collections.unmodifiableList(servers));
+			return context.succeededFuture(Collections.unmodifiableList(servers));
 		} catch (RuntimeException e) {
-			return Future.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
+			return context.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
 					"Malformed TURN credential response: " + e.getMessage(), e));
 		}
 	}
@@ -308,7 +308,7 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 			return;
 		}
 		closed = true;
-		httpClient.close();
+		context.runOnContext(httpClient::close);
 	}
 
 	/** Builder for {@link BosonIceServerProvider}. */

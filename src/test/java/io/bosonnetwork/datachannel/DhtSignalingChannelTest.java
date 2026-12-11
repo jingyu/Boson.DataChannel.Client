@@ -32,8 +32,13 @@ import java.util.Optional;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
+import io.vertx.core.Vertx;
+import org.jspecify.annotations.Nullable;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import io.bosonnetwork.AnnounceResult;
@@ -51,6 +56,24 @@ import io.bosonnetwork.utils.StringUtils;
 import static org.junit.jupiter.api.Assertions.*;
 
 class DhtSignalingChannelTest {
+	private Vertx vertx;
+
+	@BeforeEach
+	void setUp() {
+		vertx = Vertx.vertx();
+	}
+
+	@AfterEach
+	void tearDown() throws Exception {
+		vertx.close().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+	}
+
+	private static void awaitContext(DhtSignalingChannel channel) throws InterruptedException {
+		CountDownLatch drained = new CountDownLatch(1);
+		channel.runOnContext(drained::countDown);
+		assertTrue(drained.await(5, TimeUnit.SECONDS), "Timed out waiting for DhtSignalingChannel context");
+	}
+
 	private static byte[] fillBytes(int len, int seed) {
 		byte[] out = new byte[len];
 		for (int i = 0; i < len; i++) {
@@ -63,7 +86,7 @@ class DhtSignalingChannelTest {
 	void seedsSequenceFromExistingDhtValueAfterRestartAndMergesSnapshots() throws Exception {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
-		FakeDhtNode dht = new FakeDhtNode();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
 
 		// Pre-populate Alice -> Bob slot with sequence number 7 as if from a previous process run.
 		var aliceToBobSlot = new CryptoIdentity(
@@ -86,7 +109,7 @@ class DhtSignalingChannelTest {
 				1694498815L, new InetSocketAddress(InetAddress.getByName("203.0.113.10"), 6000));
 
 		try (DhtSignalingChannel ch = new DhtSignalingChannel(
-				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
+				vertx, dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
 			SignalMessage offer = SignalMessage.builder(SignalType.OFFER, sessionId)
 					.iceCredentials("ufragA", "passwordAAAAAAAAAAAAAAAA")
 					.certFingerprint(fp)
@@ -133,15 +156,16 @@ class DhtSignalingChannelTest {
 	void chainsSubscribeBeforeStoringOfferAndDeduplicatesConcurrentSubscribes() throws Exception {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
-		FakeDhtNode dht = new FakeDhtNode();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
 		CompletableFuture<Void> releaseSubscribe = new CompletableFuture<>();
 		dht.subscribeGate = releaseSubscribe;
 
 		try (DhtSignalingChannel ch = new DhtSignalingChannel(
-				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
+				vertx, dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
 			// Two concurrent subscribePeer calls must coalesce into one node.subscribeValue call.
 			CompletableFuture<Void> sub1 = ch.subscribePeer(bob.getId());
 			CompletableFuture<Void> sub2 = ch.subscribePeer(bob.getId());
+			awaitContext(ch);
 			assertEquals(1, dht.subscribeCalls.get());
 
 			SignalMessage offer = SignalMessage.builder(SignalType.OFFER, StringUtils.random(16))
@@ -150,6 +174,7 @@ class DhtSignalingChannelTest {
 					.tieBreaker(99L)
 					.build();
 			CompletableFuture<Void> sendFut = ch.send(bob.getId(), offer);
+			awaitContext(ch);
 
 			// Offer MUST NOT be stored until subscribePeer completes.
 			assertEquals(0, dht.storeCalls.get(), "OFFER must wait for return-slot subscription before storeValue");
@@ -169,7 +194,7 @@ class DhtSignalingChannelTest {
 	void filtersStaleAndDuplicateInboundSnapshotsAndCancelsOnClose() throws Exception {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
-		FakeDhtNode dht = new FakeDhtNode();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
 
 		var bobToAliceSlot = new CryptoIdentity(
 				DhtSignalingChannel.deriveSlotKeyPair(bob, alice.getId(), bob.getId(), alice.getId()));
@@ -190,6 +215,7 @@ class DhtSignalingChannelTest {
 		dht.deliverRaw(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 5, m5)); // duplicate
 		dht.deliverRaw(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 3, m3)); // stale
 		dht.deliverRaw(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 6, m6)); // newer
+		awaitContext(ch);
 
 		assertEquals(2, received.size());
 		assertEquals(5, received.get(0).getReasonCode());
@@ -197,6 +223,7 @@ class DhtSignalingChannelTest {
 
 		reg.close();
 		ch.close();
+		awaitContext(ch);
 		assertTrue(dht.lastCancelled.get(), "close() must cancel active DHT subscriptions");
 
 		CompletionException ex = assertThrows(CompletionException.class,
@@ -206,21 +233,24 @@ class DhtSignalingChannelTest {
 	}
 
 	@Test
-	void closeSettlesPendingSubscribeAndCancelsLateDhtHandle() {
+	void closeSettlesPendingSubscribeAndCancelsLateDhtHandle() throws Exception {
 		var alice = new CryptoIdentity();
 		var bob = new CryptoIdentity();
-		var dht = new FakeDhtNode();
+		var dht = new FakeDhtNode(vertx);
 		var releaseSubscribe = new CompletableFuture<Void>();
 		dht.subscribeGate = releaseSubscribe;
 
 		try (var channel = new DhtSignalingChannel(dht.asNode(), alice)) {
 			var pending = channel.subscribePeer(bob.getId());
+			awaitContext(channel);
 			assertFalse(pending.isDone());
 
 			channel.close();
+			awaitContext(channel);
 			assertTrue(pending.isCompletedExceptionally());
 
 			releaseSubscribe.complete(null);
+			awaitContext(channel);
 			assertTrue(dht.lastCancelled.get());
 			assertTrue(dht.listeners.isEmpty());
 		}
@@ -263,11 +293,11 @@ class DhtSignalingChannelTest {
 	void failsSendWhenDhtStoreReturnsNoTargets() {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
-		FakeDhtNode dht = new FakeDhtNode();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
 		dht.nextAnnounceResult = AnnounceResult.of(List.of()); // NO_TARGETS
 
 		try (DhtSignalingChannel ch = new DhtSignalingChannel(
-				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
+				vertx, dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
 			SignalMessage offer = SignalMessage.builder(SignalType.OFFER, StringUtils.random(16))
 					.iceCredentials("ufragA", "passwordAAAAAAAAAAAAAAAA")
 					.certFingerprint(fillBytes(32, 31))
@@ -297,7 +327,7 @@ class DhtSignalingChannelTest {
 	void destroyedIdentityFailsSendThroughItsFuture() {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
-		FakeDhtNode dht = new FakeDhtNode();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
 		SignalMessage close = SignalMessage.builder(SignalType.CLOSE, StringUtils.random(16)).build();
 
 		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
@@ -316,11 +346,11 @@ class DhtSignalingChannelTest {
 	void allowsSubscribeRetryAfterSynchronousFailure() throws Exception {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
-		FakeDhtNode dht = new FakeDhtNode();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
 		dht.subscribeFailure = () -> new IllegalStateException("DHT node is not running");
 
 		try (DhtSignalingChannel ch = new DhtSignalingChannel(
-				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
+				vertx, dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
 			CompletionException ex = assertThrows(CompletionException.class,
 					() -> ch.subscribePeer(bob.getId()).join());
             assertInstanceOf(IllegalStateException.class, ex.getCause());
@@ -336,14 +366,16 @@ class DhtSignalingChannelTest {
 	void allowsSubscribeRetryAfterNodeCancellation() throws Exception {
 		var alice = new CryptoIdentity();
 		var bob = new CryptoIdentity();
-		var dht = new FakeDhtNode();
+		var dht = new FakeDhtNode(vertx);
 
 		try (var channel = new DhtSignalingChannel(dht.asNode(), alice)) {
 			dht.subscribeFailure = () -> new CancellationException("DHT subscription cancelled");
 			CompletableFuture<Void> canceled = channel.subscribePeer(bob.getId());
+			assertThrows(CancellationException.class, canceled::join);
 			assertTrue(canceled.isCancelled());
 
 			var canceled2 = channel.subscribePeer(bob.getId());
+			assertThrows(CancellationException.class, canceled2::join);
 			assertTrue(canceled2.isCancelled());
 			assertNotSame(canceled, canceled2);
 			assertEquals(2, dht.subscribeCalls.get());
@@ -358,7 +390,7 @@ class DhtSignalingChannelTest {
 	void cancellingOneSubscribeWaiterKeepsTheSharedSubscription() throws Exception {
 		var alice = new CryptoIdentity();
 		var bob = new CryptoIdentity();
-		var dht = new FakeDhtNode();
+		var dht = new FakeDhtNode(vertx);
 		var releaseSubscribe = new CompletableFuture<Void>();
 		dht.subscribeGate = releaseSubscribe;
 
@@ -375,6 +407,7 @@ class DhtSignalingChannelTest {
 			assertEquals(1, dht.subscribeCalls.get());
 
 			channel.unsubscribePeer(bob.getId());
+			awaitContext(channel);
 			assertTrue(dht.lastCancelled.get());
 		}
 	}
@@ -383,7 +416,7 @@ class DhtSignalingChannelTest {
 	void ignoresLateCloseAndCandidatesForSupersededSession() throws Exception {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
-		FakeDhtNode dht = new FakeDhtNode();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
 
 		var aliceToBobSlot = new CryptoIdentity(
 				DhtSignalingChannel.deriveSlotKeyPair(alice, bob.getId(), alice.getId(), bob.getId()));
@@ -392,7 +425,7 @@ class DhtSignalingChannelTest {
 		byte[] fp = fillBytes(32, 42);
 
 		try (DhtSignalingChannel ch = new DhtSignalingChannel(
-				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
+				vertx, dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
 			SignalMessage offer1 = SignalMessage.builder(SignalType.OFFER, session1)
 					.iceCredentials("ufrag1", "password1111111111111111")
 					.certFingerprint(fp)
@@ -437,7 +470,7 @@ class DhtSignalingChannelTest {
 	void preservesKnownSequenceNumberAcrossUnsubscribeAndResubscribe() throws Exception {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
-		FakeDhtNode dht = new FakeDhtNode();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
 
 		var bobToAliceSlot = new CryptoIdentity(
 				DhtSignalingChannel.deriveSlotKeyPair(bob, alice.getId(), bob.getId(), alice.getId()));
@@ -451,16 +484,18 @@ class DhtSignalingChannelTest {
 
 		List<SignalMessage> received = new CopyOnWriteArrayList<>();
 		try (DhtSignalingChannel ch = new DhtSignalingChannel(
-				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
+				vertx, dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 3L)) {
 			ch.onMessage((from, msg) -> received.add(msg));
 
 			ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
+			awaitContext(ch);
 			assertEquals(-1, dht.lastKnownSeq.get());
 			assertEquals(1, received.size());
 
 			// Unsubscribe and resubscribe must pass knownSequenceNumber=5 and not replay the old offer.
 			ch.unsubscribePeer(bob.getId());
 			ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
+			awaitContext(ch);
 			assertEquals(5, dht.lastKnownSeq.get());
 			assertEquals(1, received.size(), "Old DHT offer at seq=5 must not be replayed on resubscribe");
 
@@ -468,24 +503,26 @@ class DhtSignalingChannelTest {
 			ch.unsubscribePeer(bob.getId());
 			ch.resetInboundSequence(bob.getId());
 			ch.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
+			awaitContext(ch);
 			assertEquals(-1, dht.lastKnownSeq.get());
 		}
 	}
 
 	@Test
 	void discardsAnUpdateStillDecodingWhenThePeerIsUnsubscribed() throws Exception {
-		var decryptStarted = new CountDownLatch(1);
-		var resumeDecrypt = new CompletableFuture<Void>();
+		var bob = new CryptoIdentity();
+		var channelRef = new AtomicReference<DhtSignalingChannel>();
+		var unsubscribeOnce = new AtomicBoolean(true);
 		var alice = new CryptoIdentity() {
 			@Override
 			public byte[] decrypt(Id sender, byte[] nonce, byte[] data) throws CryptoException {
-				decryptStarted.countDown();
-				resumeDecrypt.join();
+				if (unsubscribeOnce.compareAndSet(true, false)) {
+					channelRef.get().unsubscribePeer(bob.getId());
+				}
 				return super.decrypt(sender, nonce, data);
 			}
 		};
-		var bob = new CryptoIdentity();
-		var dht = new FakeDhtNode();
+		var dht = new FakeDhtNode(vertx);
 		var bobToAliceSlot = new CryptoIdentity(
 				DhtSignalingChannel.deriveSlotKeyPair(bob, alice.getId(), bob.getId(), alice.getId()));
 		var message = SignalMessage.builder(SignalType.CLOSE, StringUtils.random(16)).build();
@@ -493,21 +530,29 @@ class DhtSignalingChannelTest {
 		var received = new AtomicInteger();
 
 		try (var channel = new DhtSignalingChannel(dht.asNode(), alice)) {
+			channelRef.set(channel);
 			channel.onMessage((from, msg) -> received.incrementAndGet());
 			channel.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
-			var oldDelivery = CompletableFuture.runAsync(() -> dht.deliverRaw(bobToAliceSlot.getId(), value));
-			try {
-				assertTrue(decryptStarted.await(5, TimeUnit.SECONDS));
-				channel.unsubscribePeer(bob.getId());
-				channel.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
-			} finally {
-				resumeDecrypt.complete(null);
-			}
-			oldDelivery.get(5, TimeUnit.SECONDS);
-			assertEquals(0, received.get());
 
 			dht.deliverRaw(bobToAliceSlot.getId(), value);
+			awaitContext(channel);
+			assertEquals(0, received.get());
+
+			channel.subscribePeer(bob.getId()).get(5, TimeUnit.SECONDS);
+			dht.deliverRaw(bobToAliceSlot.getId(), value);
+			awaitContext(channel);
 			assertEquals(1, received.get());
+		}
+	}
+
+	@Test
+	void constructorUnwrapsVertxOrAcceptsExplicitVertx() {
+		var alice = new CryptoIdentity();
+		var noVertxDht = new FakeDhtNode(null);
+
+		assertThrows(IllegalArgumentException.class, () -> new DhtSignalingChannel(noVertxDht.asNode(), alice));
+		try (var explicit = new DhtSignalingChannel(vertx, noVertxDht.asNode(), alice)) {
+			assertNotNull(explicit);
 		}
 	}
 
@@ -515,7 +560,7 @@ class DhtSignalingChannelTest {
 	void recoversWhenExpiredDhtSlotRestartsSequence() throws Exception {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
-		FakeDhtNode dht = new FakeDhtNode();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
 
 		var aliceToBobSlot = new CryptoIdentity(
 				DhtSignalingChannel.deriveSlotKeyPair(alice, bob.getId(), alice.getId(), bob.getId()));
@@ -523,12 +568,12 @@ class DhtSignalingChannelTest {
 		long t2 = DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 5_000L;
 
 		List<SignalMessage> bobReceived = new CopyOnWriteArrayList<>();
-		try (DhtSignalingChannel bobCh = new DhtSignalingChannel(dht.asNode(), bob, () -> t1)) {
+		try (DhtSignalingChannel bobCh = new DhtSignalingChannel(vertx, dht.asNode(), bob, () -> t1)) {
 			bobCh.onMessage((from, msg) -> bobReceived.add(msg));
 			bobCh.subscribePeer(alice.getId()).get(5, TimeUnit.SECONDS);
 
 			// First generation: Alice publishes at epoch floor t1 (seq=100) and Bob receives it.
-			try (DhtSignalingChannel aliceRun1 = new DhtSignalingChannel(dht.asNode(), alice, () -> t1)) {
+			try (DhtSignalingChannel aliceRun1 = new DhtSignalingChannel(vertx, dht.asNode(), alice, () -> t1)) {
 				SignalMessage offer1 = SignalMessage.builder(SignalType.OFFER, StringUtils.random(16))
 						.iceCredentials("ufrag1", "password1111111111111111")
 						.certFingerprint(fillBytes(32, 61))
@@ -539,6 +584,7 @@ class DhtSignalingChannelTest {
 				Value stored1 = dht.stored.get(aliceToBobSlot.getId());
 				assertEquals(100, stored1.getSequenceNumber());
 				dht.deliver(aliceToBobSlot.getId(), stored1);
+				awaitContext(bobCh);
 				assertEquals(1, bobReceived.size());
 			}
 
@@ -549,7 +595,7 @@ class DhtSignalingChannelTest {
 			assertEquals(100, dht.lastKnownSeq.get());
 
 			// Alice restarts later at t2; epoch floor (5000) exceeds Bob's watermark (100).
-			try (DhtSignalingChannel aliceRun2 = new DhtSignalingChannel(dht.asNode(), alice, () -> t2)) {
+			try (DhtSignalingChannel aliceRun2 = new DhtSignalingChannel(vertx, dht.asNode(), alice, () -> t2)) {
 				SignalMessage offer2 = SignalMessage.builder(SignalType.OFFER, StringUtils.random(16))
 						.iceCredentials("ufrag2", "password2222222222222222")
 						.certFingerprint(fillBytes(32, 63))
@@ -560,6 +606,7 @@ class DhtSignalingChannelTest {
 				Value stored2 = dht.stored.get(aliceToBobSlot.getId());
 				assertEquals(5_000, stored2.getSequenceNumber());
 				dht.deliver(aliceToBobSlot.getId(), stored2);
+				awaitContext(bobCh);
 				assertEquals(2, bobReceived.size(),
 						"Fresh offer after DHT expiry must exceed long-running receiver's old watermark");
 			}
@@ -575,12 +622,14 @@ class DhtSignalingChannelTest {
 			Value resetVal = encryptedValue(aliceToBobSlot, bob.getId(), 0, offer3);
 			dht.stored.put(aliceToBobSlot.getId(), resetVal);
 			dht.deliver(aliceToBobSlot.getId(), resetVal);
+			awaitContext(bobCh);
 			assertEquals(2, bobReceived.size(),
 					"Monotonic DHT subscription must filter seq=0 below active watermark 5000");
 
 			bobCh.unsubscribePeer(alice.getId());
 			bobCh.resetInboundSequence(alice.getId());
 			bobCh.subscribePeer(alice.getId()).get(5, TimeUnit.SECONDS);
+			awaitContext(bobCh);
 			assertEquals(-1, dht.lastKnownSeq.get());
 			assertEquals(3, bobReceived.size(),
 					"Explicit resetInboundSequence + resubscribe must recover a peer restarted at seq=0");
@@ -591,7 +640,7 @@ class DhtSignalingChannelTest {
 	void reentrantCallsDuringSynchronousSubscribeDeliveryDoNotRecurse() throws Exception {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
-		FakeDhtNode dht = new FakeDhtNode();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
 
 		var bobToAliceSlot = new CryptoIdentity(
 				DhtSignalingChannel.deriveSlotKeyPair(bob, alice.getId(), bob.getId(), alice.getId()));
@@ -606,7 +655,7 @@ class DhtSignalingChannelTest {
 		List<Throwable> callbackErrors = new CopyOnWriteArrayList<>();
 		CompletableFuture<CompletableFuture<Void>> sendFutureRef = new CompletableFuture<>();
 		try (DhtSignalingChannel ch = new DhtSignalingChannel(
-				dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 10L)) {
+				vertx, dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 10L)) {
 			AutoCloseable firstListener = ch.onMessage((from, msg) -> {
 				delivered.incrementAndGet();
 				try {
@@ -631,6 +680,7 @@ class DhtSignalingChannelTest {
 
 			// Also verify reentrant unsubscribePeer + resetInboundSequence during synchronous delivery.
 			ch.unsubscribePeer(bob.getId());
+			awaitContext(ch);
 			dht.lastCancelled.set(false);
 			dht.stored.put(bobToAliceSlot.getId(), encryptedValue(bobToAliceSlot, alice.getId(), 6, offer));
 			ch.onMessage((from, msg) -> {
@@ -642,6 +692,8 @@ class DhtSignalingChannelTest {
 				}
 			});
 			CompletableFuture<Void> resub = ch.subscribePeer(bob.getId());
+			assertThrows(CancellationException.class, resub::join);
+			awaitContext(ch);
 			assertTrue(resub.isCancelled());
 			assertTrue(dht.lastCancelled.get());
 			assertTrue(callbackErrors.isEmpty(), "Reentrant teardown must not fail: " + callbackErrors);
@@ -652,20 +704,23 @@ class DhtSignalingChannelTest {
 	void unsubscribePeerCancelsInFlightSubscribeAndLateSubscription() throws Exception {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
-		FakeDhtNode dht = new FakeDhtNode();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
 		CompletableFuture<Void> gate = new CompletableFuture<>();
 		dht.subscribeGate = gate;
 
 		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
 			CompletableFuture<Void> pending = ch.subscribePeer(bob.getId());
+			awaitContext(ch);
 			assertFalse(pending.isDone());
 
 			ch.unsubscribePeer(bob.getId());
+			awaitContext(ch);
 			assertTrue(pending.isCancelled());
 			assertThrows(CancellationException.class, pending::join);
 
 			// Late DHT subscription completion must immediately cancel the obsolete Subscription.
 			gate.complete(null);
+			awaitContext(ch);
 			assertTrue(dht.lastCancelled.get());
 
 			// A subsequent subscribePeer must succeed cleanly.
@@ -687,6 +742,7 @@ class DhtSignalingChannelTest {
 	}
 
 	private static final class FakeDhtNode {
+		private final @Nullable Vertx vertx;
 		final Map<Id, Value> stored = new ConcurrentHashMap<>();
 		final Map<Id, SubscriptionListener<Value>> listeners = new ConcurrentHashMap<>();
 		final Map<Id, AtomicInteger> subscriptionWatermarks = new ConcurrentHashMap<>();
@@ -699,6 +755,10 @@ class DhtSignalingChannelTest {
 				new AnnounceResult.Target(Id.random(), AnnounceResult.Outcome.ACKNOWLEDGED, null)));
 		volatile Supplier<RuntimeException> subscribeFailure;
 
+		FakeDhtNode(@Nullable Vertx vertx) {
+			this.vertx = vertx;
+		}
+
 		@SuppressWarnings("unchecked")
 		Node asNode() {
 			return (Node) Proxy.newProxyInstance(
@@ -706,6 +766,12 @@ class DhtSignalingChannelTest {
 					new Class<?>[]{Node.class},
 					(proxy, method, args) -> {
 						switch (method.getName()) {
+							case "unwrap": {
+								Class<?> clazz = (Class<?>) args[0];
+								return vertx != null && clazz.isInstance(vertx)
+										? Optional.of(clazz.cast(vertx))
+										: Optional.empty();
+							}
 							case "findValue": {
 								Id id = (Id) args[0];
 								return CompletableFuture.completedFuture(Optional.ofNullable(stored.get(id)));

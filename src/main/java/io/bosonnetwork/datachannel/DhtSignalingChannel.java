@@ -26,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -33,13 +34,12 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
+import io.vertx.core.Vertx;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -86,16 +86,19 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	// 2025-01-01T00:00:00Z epoch offset for monotonic DHT sequence floors (fits in signed 32-bit int until 2093).
 	static final long SEQUENCE_EPOCH_SECONDS = 1_735_689_600L;
 
+	private final VertxContext context;
 	private final Node node;
 	private final Identity localIdentity;
 	private final LongSupplier clockSeconds;
-	private final List<BiConsumer<Id, SignalMessage>> listeners = new CopyOnWriteArrayList<>();
-	private final Map<Id, OutboundSlot> outboundSlots = new ConcurrentHashMap<>();
-	private final Map<Id, InboundSlot> subscriptions = new ConcurrentHashMap<>();
+	// All mutable collections and slot state below are owned exclusively by context.
+	private final List<BiConsumer<Id, SignalMessage>> listeners = new ArrayList<>();
+	private final Map<Id, OutboundSlot> outboundSlots = new HashMap<>();
+	private final Map<Id, InboundSlot> subscriptions = new HashMap<>();
 	private volatile boolean closed;
 
 	/**
 	 * Creates a DHT signaling adapter using {@code node} both as DHT transport and local identity.
+	 * The underlying {@link Vertx} instance is obtained via {@link Node#unwrap(Class)}.
 	 *
 	 * @param node running Boson DHT node ({@code KadNode} or {@code HiggsNode})
 	 */
@@ -106,18 +109,50 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	/**
 	 * Creates a DHT signaling adapter using {@code node} for DHT storage/subscriptions and
 	 * {@code localIdentity} for DH slot derivation and end-to-end encryption.
+	 * The underlying {@link Vertx} instance is obtained via {@link Node#unwrap(Class)}.
 	 *
 	 * @param node          running Boson DHT node
 	 * @param localIdentity local peer identity
 	 */
 	public DhtSignalingChannel(Node node, Identity localIdentity) {
-		this(node, localIdentity, () -> System.currentTimeMillis() / 1000L);
+		this(unwrapVertx(node), node, localIdentity);
 	}
 
-	DhtSignalingChannel(Node node, Identity localIdentity, LongSupplier clockSeconds) {
+	/**
+	 * Creates a DHT signaling adapter bound to {@code vertx}, using {@code node} both as DHT
+	 * transport and local identity.
+	 *
+	 * @param vertx Vert.x instance
+	 * @param node  running Boson DHT node
+	 */
+	public DhtSignalingChannel(Vertx vertx, Node node) {
+		this(vertx, node, node);
+	}
+
+	/**
+	 * Creates a DHT signaling adapter bound to {@code vertx}, using {@code node} for DHT
+	 * storage/subscriptions and {@code localIdentity} for DH slot derivation and end-to-end
+	 * encryption.
+	 *
+	 * @param vertx         Vert.x instance
+	 * @param node          running Boson DHT node
+	 * @param localIdentity local peer identity
+	 */
+	public DhtSignalingChannel(Vertx vertx, Node node, Identity localIdentity) {
+		this(vertx, node, localIdentity, () -> System.currentTimeMillis() / 1000L);
+	}
+
+	DhtSignalingChannel(Vertx vertx, Node node, Identity localIdentity, LongSupplier clockSeconds) {
+		this.context = VertxContext.ofCurrentOrNew(Objects.requireNonNull(vertx, "vertx"));
 		this.node = Objects.requireNonNull(node, "node");
 		this.localIdentity = Objects.requireNonNull(localIdentity, "localIdentity");
 		this.clockSeconds = Objects.requireNonNull(clockSeconds, "clockSeconds");
+	}
+
+	private static Vertx unwrapVertx(Node node) {
+		Objects.requireNonNull(node, "node");
+		return node.unwrap(Vertx.class).orElseThrow(() -> new IllegalArgumentException(
+				"Node does not expose a Vertx instance; use DhtSignalingChannel(Vertx, Node, Identity)"));
 	}
 
 	/**
@@ -159,39 +194,26 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	 * @return a future completing when the DHT subscription is established
 	 */
 	public CompletableFuture<Void> subscribePeer(Id remotePeerId) {
-		return ContextualFuture.ofCaller(subscribePeerFuture(remotePeerId));
-	}
-
-	private Future<Void> subscribePeerFuture(Id remotePeerId) {
 		Objects.requireNonNull(remotePeerId, "remotePeerId");
 		if (closed) {
-			return Future.failedFuture(new ChannelException(
+			return ContextualFuture.failedFuture(new ChannelException(
+					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
+		}
+		return ContextualFuture.ofCaller(context.callOnContext(() -> subscribePeerInternal(remotePeerId)));
+	}
+
+	private Future<Void> subscribePeerInternal(Id remotePeerId) {
+		if (closed) {
+			return context.failedFuture(new ChannelException(
 					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
 		}
 
-		boolean[] created = {false};
-		InboundSlot slot = subscriptions.compute(remotePeerId, (id, s) -> {
-			if (s != null && !s.future.failed()) {
-				// Allow retry after previous subscribe failed or canceled.
-				return s;
-			}
-
-			int knownSeq = s != null ? s.forceCancel() : -1;
-			created[0] = true;
-			return new InboundSlot(Promise.promise(), knownSeq);
-		});
-
-		if (created[0]) {
+		InboundSlot slot = subscriptions.get(remotePeerId);
+		if (slot == null || slot.future.failed()) {
+			int knownSeq = slot != null ? slot.forceCancel() : -1;
+			slot = new InboundSlot(context.promise(), knownSeq);
+			subscriptions.put(remotePeerId, slot);
 			slot.startSubscription(remotePeerId);
-		}
-
-		if (closed) {
-			// Close may have missed a slot whose setup was still inside compute.
-			subscriptions.remove(remotePeerId, slot);
-			ChannelException closedErr = new ChannelException(
-					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed");
-			slot.forceCancel(closedErr);
-			return Future.failedFuture(closedErr);
 		}
 
 		return slot.future.mapEmpty();
@@ -204,9 +226,12 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	 */
 	public void unsubscribePeer(Id remotePeerId) {
 		Objects.requireNonNull(remotePeerId, "remotePeerId");
-		subscriptions.computeIfPresent(remotePeerId, (id, slot) -> {
-			int highestSeq = slot.forceCancel();
-			return new InboundSlot(Future.failedFuture(new CancellationException()), highestSeq);
+		context.runOnContext(() -> {
+			InboundSlot slot = subscriptions.get(remotePeerId);
+			if (slot != null) {
+				int highestSeq = slot.forceCancel();
+				subscriptions.put(remotePeerId, new InboundSlot(context.failedFuture(new CancellationException()), highestSeq));
+			}
 		});
 	}
 
@@ -218,12 +243,16 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	 */
 	public void resetInboundSequence(Id remotePeerId) {
 		Objects.requireNonNull(remotePeerId, "remotePeerId");
-		subscriptions.computeIfPresent(remotePeerId, (id, slot) -> {
-			if (slot.future.failed()) {
-				return null;
+		context.runOnContext(() -> {
+			InboundSlot slot = subscriptions.get(remotePeerId);
+			if (slot == null) {
+				return;
 			}
-			slot.resetSequence();
-			return slot;
+			if (slot.future.failed()) {
+				subscriptions.remove(remotePeerId);
+			} else {
+				slot.resetSequence();
+			}
 		});
 	}
 
@@ -235,36 +264,33 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 			return ContextualFuture.failedFuture(new ChannelException(
 					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
 		}
+		return ContextualFuture.ofCaller(context.callOnContext(() -> sendInternal(remotePeerId, message)));
+	}
+
+	private Future<Void> sendInternal(Id remotePeerId, SignalMessage message) {
+		if (closed) {
+			return context.failedFuture(new ChannelException(
+					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
+		}
 
 		OutboundSlot slot = outboundSlots.get(remotePeerId);
 		if (slot == null) {
 			try {
 				Signature.KeyPair slotKeyPair = deriveSlotKeyPair(
 						localIdentity, remotePeerId, localIdentity.getId(), remotePeerId);
-				boolean[] created = {false};
-				slot = outboundSlots.computeIfAbsent(remotePeerId, id -> {
-					created[0] = true;
-					return new OutboundSlot(remotePeerId, new CryptoIdentity(slotKeyPair));
-				});
-				if (created[0]) {
-					slot.seedSlotSequence();
-				}
+				slot = new OutboundSlot(remotePeerId, new CryptoIdentity(slotKeyPair));
+				outboundSlots.put(remotePeerId, slot);
+				slot.seedSlotSequence();
 			} catch (ChannelException e) {
-				return ContextualFuture.failedFuture(e);
+				return context.failedFuture(e);
 			} catch (RuntimeException e) {
-				return ContextualFuture.failedFuture(new ChannelException(
+				return context.failedFuture(new ChannelException(
 						ChannelException.ErrorCode.SIGNALING_ERROR,
 						"Failed to initialize DHT signaling slot for peer " + remotePeerId, e));
 			}
 		}
 
-		if (closed) {
-			outboundSlots.remove(remotePeerId, slot);
-			return ContextualFuture.failedFuture(new ChannelException(
-					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
-		}
-
-		return ContextualFuture.ofCaller(slot.send(message));
+		return slot.send(message);
 	}
 
 	private int currentEpochSequenceFloor() {
@@ -278,21 +304,31 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	@Override
 	public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> listener) {
 		Objects.requireNonNull(listener, "listener");
-		listeners.add(listener);
-		return () -> listeners.remove(listener);
+		context.runOnContext(() -> {
+			if (!closed) {
+				listeners.add(listener);
+			}
+		});
+		return () -> context.runOnContext(() -> listeners.remove(listener));
 	}
 
 	@Override
 	public void close() {
 		closed = true;
-		ChannelException closedErr = new ChannelException(
-				ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed");
-		for (InboundSlot rec : subscriptions.values()) {
-			rec.forceCancel(closedErr);
-		}
-		subscriptions.clear();
-		outboundSlots.clear();
-		listeners.clear();
+		context.runOnContext(() -> {
+			ChannelException closedErr = new ChannelException(
+					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed");
+			for (InboundSlot rec : subscriptions.values()) {
+				rec.forceCancel(closedErr);
+			}
+			subscriptions.clear();
+			outboundSlots.clear();
+			listeners.clear();
+		});
+	}
+
+	void runOnContext(Runnable action) {
+		context.runOnContext(action);
 	}
 
 	static byte[] encodeFittingBudget(SignalMessage message) throws ChannelException {
@@ -368,8 +404,8 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	private final class InboundSlot {
 		private final @Nullable Promise<Subscription> promise;
 		private final Future<Subscription> future;
-		private volatile int highestSeq;
-		private volatile boolean cancelled;
+		private int highestSeq;
+		private boolean cancelled;
 
 		InboundSlot(Promise<Subscription> promise, int highestSeq) {
 			this.promise = Objects.requireNonNull(promise, "promise");
@@ -401,14 +437,15 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 						localIdentity, remotePeerId, remotePeerId, localIdentity.getId());
 				Id slotId = Id.of(inboundSlot.publicKey().bytes());
 
-				node.subscribeValue(slotId, knownSeq, value -> onInboundValue(remotePeerId, value))
-						.whenComplete((sub, err) -> {
+				node.subscribeValue(slotId, knownSeq,
+								value -> context.runOnContext(() -> onInboundValue(remotePeerId, value)))
+						.whenComplete((sub, err) -> context.runOnContext(() -> {
 							if (err != null) {
 								fail(err);
 								return;
 							}
 							complete(sub);
-						});
+						}));
 			} catch (ChannelException | RuntimeException | Error e) {
 				fail(e);
 				if (e instanceof Error ee) {
@@ -418,17 +455,12 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		}
 
 		int cancel() {
-			boolean firstCancellation;
-			int sequence;
-			synchronized (this) {
-				firstCancellation = !cancelled;
-				cancelled = true;
-				sequence = highestSeq;
-			}
+			boolean firstCancellation = !cancelled;
+			cancelled = true;
 			if (firstCancellation) {
 				future.onSuccess(Subscription::cancel);
 			}
-			return sequence;
+			return highestSeq;
 		}
 
 		int forceCancel() {
@@ -470,9 +502,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		}
 
 		void resetSequence() {
-			synchronized (this) {
-				highestSeq = -1;
-			}
+			highestSeq = -1;
 		}
 
 		private void onInboundValue(Id remotePeerId, Value value) {
@@ -489,24 +519,19 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 				return;
 			}
 
-			int seq = value.getSequenceNumber();
-			boolean accepted = false;
-			synchronized (this) {
-				if (closed || cancelled)
-					return;
-
-				if (seq > highestSeq) {
-					highestSeq = seq;
-					accepted = true;
-				}
-			}
-
-			if (!accepted) {
-				log.debug("Ignoring stale or duplicate DHT signaling value from {} (seq={})", remotePeerId, seq);
+			// Re-check closed/cancelled in case decrypt() triggered a re-entrant unsubscribe or close.
+			if (closed || cancelled) {
 				return;
 			}
 
-			for (BiConsumer<Id, SignalMessage> listener : listeners) {
+			int seq = value.getSequenceNumber();
+			if (seq <= highestSeq) {
+				log.debug("Ignoring stale or duplicate DHT signaling value from {} (seq={})", remotePeerId, seq);
+				return;
+			}
+			highestSeq = seq;
+
+			for (BiConsumer<Id, SignalMessage> listener : new ArrayList<>(listeners)) {
 				try {
 					listener.accept(remotePeerId, message);
 				} catch (RuntimeException e) {
@@ -519,7 +544,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	private final class OutboundSlot {
 		private final Id remotePeerId;
 		private final Identity identity;
-		private final Promise<Void> seedPromise = Promise.promise();
+		private final Promise<Void> seedPromise = context.promise();
 		private int nextSequence;
 		private Future<Void> sendChain = seedPromise.future();
 		private @Nullable SignalMessage baseSessionMessage;
@@ -534,7 +559,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 
 		private void seedSlotSequence() {
 			try {
-				node.findValue(identity.getId()).whenComplete((opt, err) -> {
+				node.findValue(identity.getId()).whenComplete((opt, err) -> context.runOnContext(() -> {
 					try {
 						if (err != null) {
 							log.debug("Initial DHT sequence lookup for slot {} failed (using epoch floor): {}",
@@ -545,16 +570,14 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 							int existingSeq = opt.get().getSequenceNumber();
 							int floor = currentEpochSequenceFloor();
 							int candidate = Math.max(floor, existingSeq + 1);
-							synchronized (this) {
-								if (candidate > nextSequence) {
-									nextSequence = candidate;
-								}
+							if (candidate > nextSequence) {
+								nextSequence = candidate;
 							}
 						}
 					} finally {
 						seedPromise.tryComplete();
 					}
-				});
+				}));
 			} catch (RuntimeException e) {
 				log.warn("Initial DHT sequence lookup threw for slot {} (using epoch floor): {}",
 						identity.getId(), e.getMessage());
@@ -612,61 +635,56 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		}
 
 		Future<Void> send(SignalMessage message) {
-			synchronized (this) {
-				Future<Void> prev = sendChain;
-				sendChain = prev.transform((ignored, err) -> Future.<Void>succeededFuture())
-						.compose(v -> {
+			Future<Void> prev = sendChain;
+			sendChain = prev.transform((ignored, err) -> context.succeededFuture())
+					.compose(v -> {
+						if (closed) {
+							return context.failedFuture(new ChannelException(
+									ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
+						}
+						Future<Void> subReady = (message.getType() == SignalType.CLOSE)
+								? context.succeededFuture()
+								: subscribePeerInternal(remotePeerId);
+						return subReady.compose(vv -> {
 							if (closed) {
-								return Future.failedFuture(new ChannelException(
+								return context.failedFuture(new ChannelException(
 										ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
 							}
-							Future<Void> subReady = (message.getType() == SignalType.CLOSE)
-									? Future.succeededFuture()
-									: subscribePeerFuture(remotePeerId);
-							return subReady.compose(vv -> {
-								if (closed) {
-									return Future.failedFuture(new ChannelException(
-											ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
-								}
 
-								Value value;
-								synchronized (this) {
-									SignalMessage snapshot = mergeForSnapshot(message);
-									if (snapshot == null) {
-										return Future.succeededFuture();
-									}
-									byte[] encoded;
-									try {
-										encoded = encodeFittingBudget(snapshot);
-									} catch (ChannelException e) {
-										return Future.failedFuture(e);
-									}
-									int floor = currentEpochSequenceFloor();
-									if (floor > nextSequence) {
-										nextSequence = floor;
-									}
-									int seq = nextSequence++;
-									value = Value.encryptedBuilder()
-											.identity(identity)
-											.recipient(remotePeerId)
-											.sequenceNumber(seq)
-											.data(encoded)
-											.build();
-								}
+							SignalMessage snapshot = mergeForSnapshot(message);
+							if (snapshot == null) {
+								return context.succeededFuture();
+							}
+							byte[] encoded;
+							try {
+								encoded = encodeFittingBudget(snapshot);
+							} catch (ChannelException e) {
+								return context.failedFuture(e);
+							}
+							int floor = currentEpochSequenceFloor();
+							if (floor > nextSequence) {
+								nextSequence = floor;
+							}
+							int seq = nextSequence++;
+							Value value = Value.encryptedBuilder()
+									.identity(identity)
+									.recipient(remotePeerId)
+									.sequenceNumber(seq)
+									.data(encoded)
+									.build();
 
-								return ContextualFuture.toVertxFuture(node.storeValue(value)).compose(result -> {
-									if (!result.isAnnounced()) {
-										return Future.failedFuture(new ChannelException(
-												ChannelException.ErrorCode.SIGNALING_ERROR,
-												"DHT signaling value was not announced to any node (status="
-														+ result.status() + ")"));
-									}
-									return Future.succeededFuture();
-								});
+							return context.toFuture(node.storeValue(value)).compose(result -> {
+								if (!result.isAnnounced()) {
+									return context.failedFuture(new ChannelException(
+											ChannelException.ErrorCode.SIGNALING_ERROR,
+											"DHT signaling value was not announced to any node (status="
+													+ result.status() + ")"));
+								}
+								return context.succeededFuture();
 							});
 						});
-				return sendChain;
-			}
+					});
+			return sendChain;
 		}
 	}
 }

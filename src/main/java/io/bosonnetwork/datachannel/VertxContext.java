@@ -24,6 +24,7 @@ package io.bosonnetwork.datachannel;
 
 import java.util.Objects;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletionStage;
 
 import io.vertx.core.Context;
 import io.vertx.core.Future;
@@ -32,6 +33,8 @@ import io.vertx.core.Vertx;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.VertxInternal;
 import org.jspecify.annotations.Nullable;
+
+import io.bosonnetwork.vertx.ContextualFuture;
 
 /**
  * Package-private Vert.x context helper composed by data-channel components to keep internal
@@ -87,6 +90,35 @@ final class VertxContext {
 
 	<T extends @Nullable Object> Promise<T> promise() {
 		return context.promise();
+	}
+
+	Future<Void> succeededFuture() {
+		return context.succeededFuture();
+	}
+
+	<T extends @Nullable Object> Future<T> succeededFuture(T result) {
+		return context.succeededFuture(result);
+	}
+
+	<T extends @Nullable Object> Future<T> failedFuture(Throwable cause) {
+		return context.failedFuture(cause);
+	}
+
+	/**
+	 * Converts an external {@link CompletionStage} into a Vert.x {@link Future} whose handlers
+	 * always execute on this context.
+	 */
+	<T extends @Nullable Object> Future<T> toFuture(CompletionStage<? extends T> stage) {
+		Future<T> source = ContextualFuture.toVertxFuture(stage);
+		Promise<T> promise = promise();
+		source.onComplete(ar -> {
+			if (ar.succeeded()) {
+				promise.tryComplete(ar.result());
+			} else {
+				promise.tryFail(ar.cause());
+			}
+		});
+		return promise.future();
 	}
 
 	void runOnContext(Runnable action) {
