@@ -49,14 +49,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
-import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.datagram.DatagramSocket;
 import io.vertx.core.datagram.DatagramSocketOptions;
-import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.net.NetClient;
 import io.vertx.core.net.NetClientOptions;
 import io.vertx.core.net.NetSocket;
@@ -105,7 +103,7 @@ import io.bosonnetwork.vertx.ContextualFuture;
  * End-to-end encrypted peer-to-peer QUIC-over-ICE data channel between two Boson peers.
  *
  * <p>Instances are created and coordinated by {@link DataChannelManager}. All native ICE and QUIC
- * operations, sockets, and timers run on a single Vert.x event-loop {@link Context}.
+ * operations, sockets, and timers run on a single Vert.x event-loop {@link io.vertx.core.Context}.
  *
  * <p>Transport architecture:
  * <ul>
@@ -136,8 +134,9 @@ public final class DataChannel implements AutoCloseable {
 	private static final InetSocketAddress VIRTUAL_CLIENT_ADDR =
 			new InetSocketAddress(InetAddress.getLoopbackAddress(), 20000);
 
+	private final VertxContext context;
 	private final Vertx vertx;
-	private final Context context;
+
 	private final CryptoIdentity deviceIdentity;
 	private final Id remotePeerId;
 	private final String sessionId;
@@ -216,10 +215,10 @@ public final class DataChannel implements AutoCloseable {
 				DataChannelConfig config, SignalingChannel signaling,
 				IceServerProvider iceServerProvider, DataChannelListener listener,
 				@Nullable Consumer<DataChannel> onTerminateCallback) throws ChannelException {
-		this.vertx = Objects.requireNonNull(vertx, "vertx");
-		this.context = vertx.getOrCreateContext();
-		this.readyPromise = promise();
-		this.closePromise = promise();
+		this.context = VertxContext.ofNew(vertx);
+		this.vertx = this.context.vertx();
+		this.readyPromise = context.promise();
+		this.closePromise = context.promise();
 		this.deviceIdentity = Objects.requireNonNull(deviceIdentity, "deviceIdentity");
 		this.remotePeerId = Objects.requireNonNull(remotePeerId, "remotePeerId");
 		this.sessionId = sessionId;
@@ -300,7 +299,7 @@ public final class DataChannel implements AutoCloseable {
 	 * @return readiness future
 	 */
 	public CompletableFuture<DataChannel> ready() {
-		return ContextualFuture.of(readyPromise.future().map(Function.identity()));
+		return ContextualFuture.ofCaller(readyPromise.future().map(Function.identity()));
 	}
 
 	Future<DataChannel> readyFuture() {
@@ -314,7 +313,7 @@ public final class DataChannel implements AutoCloseable {
 	 * @return close completion future
 	 */
 	public CompletableFuture<Void> closeFuture() {
-		return ContextualFuture.of(closePromise.future().mapEmpty());
+		return ContextualFuture.ofCaller(closePromise.future().mapEmpty());
 	}
 
 	/**
@@ -332,8 +331,8 @@ public final class DataChannel implements AutoCloseable {
 	}
 
 	Future<Integer> trackedStreamCount() {
-		Promise<Integer> promise = promise();
-		runOnChannelContext(() -> promise.tryComplete(streams.size()));
+		Promise<Integer> promise = context.promise();
+		runOnContext(() -> promise.tryComplete(streams.size()));
 		return promise.future();
 	}
 
@@ -345,7 +344,7 @@ public final class DataChannel implements AutoCloseable {
 	 * @return a future completing with the new {@link DataStream}
 	 */
 	public CompletableFuture<DataStream> openStream() {
-		return ContextualFuture.of(openStreamInternal(true));
+		return ContextualFuture.ofCaller(openStreamInternal(true));
 	}
 
 	/**
@@ -354,12 +353,12 @@ public final class DataChannel implements AutoCloseable {
 	 * @return a future completing with the new {@link DataStream}
 	 */
 	public CompletableFuture<DataStream> openUnidirectionalStream() {
-		return ContextualFuture.of(openStreamInternal(false));
+		return ContextualFuture.ofCaller(openStreamInternal(false));
 	}
 
 	private Future<DataStream> openStreamInternal(boolean bidirectional) {
-		Promise<DataStream> promise = promise();
-		runOnChannelContext(() -> {
+		Promise<DataStream> promise = context.promise();
+		runOnContext(() -> {
 			Connection conn = quicConn;
 			if (state != ChannelState.CONNECTED || conn == null || conn.isClosed() || conn.isDraining()) {
 				promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
@@ -409,8 +408,8 @@ public final class DataChannel implements AutoCloseable {
 	public CompletableFuture<Void> sendDatagram(byte[] datagram) {
 		Objects.requireNonNull(datagram, "datagram");
 		byte[] copy = datagram.clone();
-		Promise<Void> promise = promise();
-		runOnChannelContext(() -> {
+		Promise<Void> promise = context.promise();
+		runOnContext(() -> {
 			Connection conn = quicConn;
 			if (state != ChannelState.CONNECTED || conn == null || conn.isClosed() || conn.isDraining()) {
 				promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
@@ -456,7 +455,7 @@ public final class DataChannel implements AutoCloseable {
 				}
 			}
 		});
-		return ContextualFuture.of(promise);
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	/**
@@ -477,18 +476,18 @@ public final class DataChannel implements AutoCloseable {
 	 * @return a future completing once teardown finishes
 	 */
 	public CompletableFuture<Void> close(long applicationErrorCode, String reason) {
-		return ContextualFuture.of(closeInternal(applicationErrorCode, reason).mapEmpty());
+		return ContextualFuture.ofCaller(closeInternal(applicationErrorCode, reason).mapEmpty());
 	}
 
 	Future<Void> closeInternal(long applicationErrorCode, String reason) {
 		Objects.requireNonNull(reason, "reason");
-		runOnChannelContext(() -> initiateGracefulClose(applicationErrorCode, reason, null, false));
+		runOnContext(() -> initiateGracefulClose(applicationErrorCode, reason, null, false));
 		return closePromise.future();
 	}
 
 	// Called by DataChannelManager when this offer yields to a winning simultaneous remote offer.
 	void yieldSilentlyForGlare() {
-		runOnChannelContext(() -> {
+		runOnContext(() -> {
 			silentYield = true;
 			ChannelException err = new ChannelException(ChannelException.ErrorCode.GLARE_YIELDED,
 					"Yielded to simultaneous remote offer");
@@ -508,7 +507,7 @@ public final class DataChannel implements AutoCloseable {
 	// ---- Lifecycle startup & signaling entrypoints (package-private, called by Manager) ----------
 
 	void startOfferer() {
-		runOnChannelContext(() -> {
+		runOnContext(() -> {
 			if (state != ChannelState.NEW) {
 				return;
 			}
@@ -519,7 +518,7 @@ public final class DataChannel implements AutoCloseable {
 	}
 
 	void startAnswerer(SignalMessage offer) {
-		runOnChannelContext(() -> {
+		runOnContext(() -> {
 			if (state != ChannelState.NEW) {
 				return;
 			}
@@ -558,7 +557,7 @@ public final class DataChannel implements AutoCloseable {
 	}
 
 	void handleSignal(SignalMessage msg) {
-		runOnChannelContext(() -> {
+		runOnContext(() -> {
 			if (disposed || state == ChannelState.CLOSING || isClosed()) {
 				return;
 			}
@@ -674,7 +673,7 @@ public final class DataChannel implements AutoCloseable {
 			return;
 		}
 
-		serversFuture.andThen(ar -> runOnChannelContext(() -> {
+		serversFuture.andThen(ar -> runOnContext(() -> {
 			if (disposed || state == ChannelState.CLOSING || isClosed()) {
 				return;
 			}
@@ -697,7 +696,7 @@ public final class DataChannel implements AutoCloseable {
 	private void resolveIceServersAndBindSockets(List<IceServer> servers,
 			@Nullable IceCredentials initialRemoteCreds) {
 		// Perform DNS lookups and network interface enumeration off the event loop.
-		vertx.executeBlocking(() -> {
+		context.executeBlocking(() -> {
 			List<InetAddress> hostIps = config.isEnableHostCandidates()
 					? selectLocalBindAddresses()
 					: Collections.emptyList();
@@ -722,7 +721,7 @@ public final class DataChannel implements AutoCloseable {
 				}
 			}
 			return new NetworkDiscovery(hostIps, resolved);
-		}).onComplete(ar -> runOnChannelContext(() -> {
+		}).onComplete(ar -> runOnContext(() -> {
 			if (disposed || state == ChannelState.CLOSING || isClosed()) {
 				return;
 			}
@@ -756,7 +755,7 @@ public final class DataChannel implements AutoCloseable {
 		allBindings.addAll(hostBindFutures);
 		allBindings.addAll(turnUdpBindFutures);
 
-		Future.join(allBindings).onComplete(ar -> runOnChannelContext(() -> {
+		Future.join(allBindings).onComplete(ar -> runOnContext(() -> {
 			if (disposed || state == ChannelState.CLOSING || isClosed()) {
 				return;
 			}
@@ -821,7 +820,7 @@ public final class DataChannel implements AutoCloseable {
 	}
 
 	private Future<InetSocketAddress> bindUdpSocket(InetAddress ip) {
-		Promise<InetSocketAddress> promise = promise();
+		Promise<InetSocketAddress> promise = context.promise();
 		DatagramSocketOptions opts = new DatagramSocketOptions()
 				.setIpV6(ip instanceof Inet6Address);
 		DatagramSocket socket = vertx.createDatagramSocket(opts);
@@ -972,7 +971,7 @@ public final class DataChannel implements AutoCloseable {
 				flushTrickleBatch();
 				drainIceTransmit(agent, nowNanos());
 				if (!sawWaitUntil) {
-					context.runOnContext(v -> driveIce());
+					context.deferOnContext(this::driveIce);
 				}
 			}
 		} catch (IceException e) {
@@ -1005,7 +1004,7 @@ public final class DataChannel implements AutoCloseable {
 		long delayMs = deltaNanos <= 0L ? 1L : Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deltaNanos) + 1L);
 		// Cap maximum timer wait to avoid overflow on far-future deadlines.
 		delayMs = Math.min(delayMs, 60_000L);
-		iceTimerId = vertx.setTimer(delayMs, id -> runOnChannelContext(() -> {
+		iceTimerId = vertx.setTimer(delayMs, id -> runOnContext(() -> {
 			iceTimerId = -1L;
 			driveIce();
 		}));
@@ -1079,7 +1078,7 @@ public final class DataChannel implements AutoCloseable {
 	private void sendSignal(SignalMessage message) {
 		signaling.send(remotePeerId, message).whenComplete((v, err) -> {
 			if (err != null) {
-				runOnChannelContext(() -> {
+				runOnContext(() -> {
 					if (!disposed && !isClosed() && state != ChannelState.CLOSING) {
 						Throwable cause = unwrapCompletionException(err);
 						failChannel(new ChannelException(ChannelException.ErrorCode.SIGNALING_ERROR,
@@ -1146,7 +1145,7 @@ public final class DataChannel implements AutoCloseable {
 				.setLocalAddress(from.getAddress().getHostAddress());
 		NetClient client = vertx.createNetClient(opts);
 		pendingNetClients.add(client);
-		client.connect(to.getPort(), to.getAddress().getHostAddress()).onComplete(ar -> runOnChannelContext(() -> {
+		client.connect(to.getPort(), to.getAddress().getHostAddress()).onComplete(ar -> runOnContext(() -> {
 			pendingNetClients.remove(client);
 			IceAgent agent = iceAgent;
 			if (agent == null || disposed) {
@@ -1170,7 +1169,7 @@ public final class DataChannel implements AutoCloseable {
 			tcpSockets.put(tuple, socket);
 			tcpClients.put(tuple, client);
 			socket.handler(buf -> onSocketRecv(TransportType.TCP, to, actualLocal, buf));
-			socket.closeHandler(v -> runOnChannelContext(() -> {
+			socket.closeHandler(v -> runOnContext(() -> {
 				tcpSockets.remove(tuple, socket);
 				tcpClients.remove(tuple, client);
 				client.close();
@@ -1695,7 +1694,7 @@ public final class DataChannel implements AutoCloseable {
 			return;
 		}
 		long delayMs = Math.max(1L, timeoutMs);
-		quicTimerId = vertx.setTimer(delayMs, id -> runOnChannelContext(() -> {
+		quicTimerId = vertx.setTimer(delayMs, id -> runOnContext(() -> {
 			quicTimerId = -1L;
 			onQuicTimeout();
 		}));
@@ -1790,8 +1789,8 @@ public final class DataChannel implements AutoCloseable {
 	// ---- Stream operations invoked from DataStream ----------------------------------------------
 
 	Future<Void> enqueueStreamWrite(DataStream stream, byte[] data, boolean fin) {
-		Promise<Void> promise = promise();
-		runOnChannelContext(() -> {
+		Promise<Void> promise = context.promise();
+		runOnContext(() -> {
 			Connection conn = quicConn;
 			if (state != ChannelState.CONNECTED || conn == null || conn.isClosed() || conn.isDraining()) {
 				promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
@@ -1820,8 +1819,8 @@ public final class DataChannel implements AutoCloseable {
 	}
 
 	Future<byte @Nullable []> enqueueStreamRead(DataStream stream) {
-		Promise<byte @Nullable []> promise = promise();
-		runOnChannelContext(() -> {
+		Promise<byte @Nullable []> promise = context.promise();
+		runOnContext(() -> {
 			if (promise.future().isComplete()) {
 				return;
 			}
@@ -1869,8 +1868,8 @@ public final class DataChannel implements AutoCloseable {
 	}
 
 	Future<Void> resetStream(DataStream stream, long errorCode) {
-		Promise<Void> promise = promise();
-		runOnChannelContext(() -> {
+		Promise<Void> promise = context.promise();
+		runOnContext(() -> {
 			Connection conn = quicConn;
 			if (conn != null && !disposed && !conn.isClosed() && !conn.isDraining()) {
 				if (stream.isWritable() && !stream.localFinSent) {
@@ -1902,7 +1901,7 @@ public final class DataChannel implements AutoCloseable {
 
 	private void armConnectTimeout() {
 		long timeoutMs = config.getConnectTimeout().toMillis();
-		connectTimerId = vertx.setTimer(timeoutMs, id -> runOnChannelContext(() -> {
+		connectTimerId = vertx.setTimer(timeoutMs, id -> runOnContext(() -> {
 			connectTimerId = -1L;
 			if (!isConnected() && !isClosed() && state != ChannelState.CLOSING) {
 				failChannel(new ChannelException(ChannelException.ErrorCode.TIMEOUT,
@@ -1916,7 +1915,7 @@ public final class DataChannel implements AutoCloseable {
 		if (intervalMs <= 0L) {
 			return;
 		}
-		keepaliveTimerId = vertx.setPeriodic(intervalMs, id -> runOnChannelContext(() -> {
+		keepaliveTimerId = vertx.setPeriodic(intervalMs, id -> runOnContext(() -> {
 			Connection conn = quicConn;
 			if (state != ChannelState.CONNECTED || conn == null || disposed || conn.isClosed() || conn.isDraining()) {
 				return;
@@ -1978,7 +1977,7 @@ public final class DataChannel implements AutoCloseable {
 			try {
 				agent.initiateClose(nowNanos());
 				// Bound graceful TURN DELETE wait so unreachable TURN servers cannot stall disposal.
-				closeTimerId = vertx.setTimer(GRACEFUL_CLOSE_TIMEOUT_MS, id -> runOnChannelContext(() -> {
+				closeTimerId = vertx.setTimer(GRACEFUL_CLOSE_TIMEOUT_MS, id -> runOnContext(() -> {
 					closeTimerId = -1L;
 					finalizeClose();
 				}));
@@ -2111,16 +2110,8 @@ public final class DataChannel implements AutoCloseable {
 		}
 	}
 
-	private <T extends @Nullable Object> Promise<T> promise() {
-		return context instanceof ContextInternal ci ? ci.promise() : Promise.promise();
-	}
-
-	void runOnChannelContext(Runnable action) {
-		if (Vertx.currentContext() == context) {
-			action.run();
-		} else {
-			context.runOnContext(v -> action.run());
-		}
+	void runOnContext(Runnable action) {
+		context.runOnContext(action);
 	}
 
 	private void cancelTimer(long timerId) {

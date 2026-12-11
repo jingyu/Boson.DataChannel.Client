@@ -129,7 +129,7 @@ public final class DataStream {
 		}
 		byte[] copy = data.length == 0 ? EMPTY : data.clone();
 		Future<Void> future = channel.enqueueStreamWrite(this, copy, fin);
-		return ContextualFuture.of(future);
+		return ContextualFuture.ofCaller(future);
 	}
 
 	/**
@@ -152,7 +152,7 @@ public final class DataStream {
 			return ContextualFuture.failedFuture(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
 					"Stream " + id + " is send-only"));
 		}
-		return ContextualFuture.of(channel.enqueueStreamRead(this));
+		return ContextualFuture.ofCaller(channel.enqueueStreamRead(this));
 	}
 
 	/**
@@ -163,7 +163,7 @@ public final class DataStream {
 	 * @return a future completing once the reset frames have been queued and flushed
 	 */
 	public CompletableFuture<Void> reset(long errorCode) {
-		return ContextualFuture.of(channel.resetStream(this, errorCode));
+		return ContextualFuture.ofCaller(channel.resetStream(this, errorCode));
 	}
 
 	// ---- Internal helpers called exclusively on channel.context ---------------------------------

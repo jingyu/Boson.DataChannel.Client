@@ -37,11 +37,9 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
-import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
-import io.vertx.core.internal.ContextInternal;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -59,7 +57,7 @@ public final class DataChannelManager implements AutoCloseable {
 	private static final Logger log = LoggerFactory.getLogger(DataChannelManager.class);
 	private static final SecureRandom RANDOM = new SecureRandom();
 
-	private final Vertx vertx;
+	private final VertxContext context;
 	private final Id userId;
 	private final CryptoIdentity deviceIdentity;
 	private final SignalingChannel signaling;
@@ -77,7 +75,7 @@ public final class DataChannelManager implements AutoCloseable {
 	private volatile boolean closed;
 
 	private DataChannelManager(Builder builder, IceServerProvider iceServerProvider, boolean ownedIceServerProvider) {
-		this.vertx = builder.vertx;
+		this.context = VertxContext.ofCurrentOrNew(builder.vertx);
 		this.userId = Objects.requireNonNull(builder.userId, "userId");
 		this.deviceIdentity = Objects.requireNonNull(builder.deviceIdentity, "deviceIdentity");
 		this.signaling = builder.signaling;
@@ -136,7 +134,7 @@ public final class DataChannelManager implements AutoCloseable {
 					new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
 		}
 
-		Promise<DataChannel> promise = promise();
+		Promise<DataChannel> promise = context.promise();
 		PendingOutbound pending = new PendingOutbound(remotePeerId, listener, promise);
 
 		boolean startNow;
@@ -157,7 +155,7 @@ public final class DataChannelManager implements AutoCloseable {
 		if (startNow) {
 			driveOutboundNegotiation(remotePeerId, pending);
 		}
-		return ContextualFuture.of(promise);
+		return ContextualFuture.ofCaller(promise);
 	}
 
 	private void driveOutboundNegotiation(Id remotePeerId, PendingOutbound first) {
@@ -224,7 +222,7 @@ public final class DataChannelManager implements AutoCloseable {
 			}
 
 			DataChannel created = new DataChannel(
-					vertx, deviceIdentity, pending.remotePeerId, sessionId,
+					context.vertx(), deviceIdentity, pending.remotePeerId, sessionId,
 					true, tieBreaker, config,
 					signaling, iceServerProvider, pending.listener,
 					ch -> channelsBySession.remove(sessionId, ch));
@@ -550,7 +548,7 @@ public final class DataChannelManager implements AutoCloseable {
 	private @Nullable DataChannel acceptOfferWithListener(Id fromPeerId, String sessionId,
 														  SignalMessage offer, DataChannelListener listener) throws ChannelException {
 		DataChannel answerer = new DataChannel(
-				vertx, deviceIdentity, fromPeerId, offer.getSessionId(),
+				context.vertx(), deviceIdentity, fromPeerId, offer.getSessionId(),
 				false, 0L, config,
 				signaling, iceServerProvider, listener,
 				ch -> channelsBySession.remove(sessionId, ch));
@@ -882,7 +880,7 @@ public final class DataChannelManager implements AutoCloseable {
 			}
 		}
 		Future<Void> future = Future.join(futures).mapEmpty();
-		return ContextualFuture.of(future);
+		return ContextualFuture.ofCaller(future);
 	}
 
 	@Override
@@ -930,11 +928,6 @@ public final class DataChannelManager implements AutoCloseable {
 			}
 			this.offer = b.build();
 		}
-	}
-
-	private static <T extends @Nullable Object> Promise<T> promise() {
-		Context ctx = Vertx.currentContext();
-		return ctx instanceof ContextInternal ci ? ci.promise() : Promise.promise();
 	}
 
 	private static final class PendingOutbound {

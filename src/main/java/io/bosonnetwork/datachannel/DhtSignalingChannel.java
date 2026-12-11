@@ -159,7 +159,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	 * @return a future completing when the DHT subscription is established
 	 */
 	public CompletableFuture<Void> subscribePeer(Id remotePeerId) {
-		return ContextualFuture.of(subscribePeerFuture(remotePeerId));
+		return ContextualFuture.ofCaller(subscribePeerFuture(remotePeerId));
 	}
 
 	private Future<Void> subscribePeerFuture(Id remotePeerId) {
@@ -264,7 +264,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
 		}
 
-		return ContextualFuture.of(slot.send(message));
+		return ContextualFuture.ofCaller(slot.send(message));
 	}
 
 	private int currentEpochSequenceFloor() {

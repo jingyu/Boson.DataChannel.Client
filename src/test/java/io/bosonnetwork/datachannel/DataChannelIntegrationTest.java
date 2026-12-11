@@ -1122,7 +1122,7 @@ class DataChannelIntegrationTest {
 			// the buffered payload must survive and be delivered to the next read().
 			CountDownLatch contextPaused = new CountDownLatch(1);
 			CountDownLatch resumeContext = new CountDownLatch(1);
-			bobCh.runOnChannelContext(() -> {
+			bobCh.runOnContext(() -> {
 				contextPaused.countDown();
 				try {
 					resumeContext.await(5, TimeUnit.SECONDS);

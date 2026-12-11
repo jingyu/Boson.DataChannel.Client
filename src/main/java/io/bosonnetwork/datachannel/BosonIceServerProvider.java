@@ -81,7 +81,7 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 	private static final int MAX_RESPONSE_BYTES = 64 * 1024;
 	private static final int MAX_ERROR_SNIPPET_CHARS = 256;
 
-	private final Vertx vertx;
+	private final VertxContext context;
 	private final HttpClient httpClient;
 	private final String basePath;
 	private final String host;
@@ -91,7 +91,7 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 	private volatile boolean closed;
 
 	private BosonIceServerProvider(Builder builder) {
-		this.vertx = builder.vertx;
+		this.context = VertxContext.ofCurrentOrNew(builder.vertx);
 
 		Objects.requireNonNull(builder.userId, "User ID must be set");
 		Objects.requireNonNull(builder.deviceIdentity, "Device identity must be set");
@@ -142,7 +142,7 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 				.logger(log)
 				.build();
 
-		this.httpClient = vertx.createHttpClient(options);
+		this.httpClient = context.vertx().createHttpClient(options);
 	}
 
 	/**
@@ -162,7 +162,7 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 					new ChannelException(ChannelException.ErrorCode.CLOSED, "BosonIceServerProvider is closed"));
 		}
 
-		return ContextualFuture.of(ContextualFuture.callOnVertxThread(vertx, () ->
+		return ContextualFuture.ofCaller(context.callOnContext(() ->
 				nextToken().compose(token -> sendRequest(token).compose(res -> {
 					// A 401 refusal that blames our clock is retried once with a clock-adjusted token.
 					if (res.statusCode() != 401
