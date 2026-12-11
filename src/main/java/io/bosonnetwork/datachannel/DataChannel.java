@@ -298,7 +298,7 @@ public final class DataChannel implements AutoCloseable {
 	 *
 	 * @return readiness future
 	 */
-	public CompletableFuture<DataChannel> ready() {
+	public CompletableFuture<DataChannel> whenReady() {
 		return ContextualFuture.ofCaller(readyPromise.future().map(Function.identity()));
 	}
 
@@ -312,7 +312,7 @@ public final class DataChannel implements AutoCloseable {
 	 *
 	 * @return close completion future
 	 */
-	public CompletableFuture<Void> closeFuture() {
+	public CompletableFuture<Void> whenClosed() {
 		return ContextualFuture.ofCaller(closePromise.future().mapEmpty());
 	}
 

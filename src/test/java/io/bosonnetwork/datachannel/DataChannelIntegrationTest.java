@@ -70,6 +70,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -1180,11 +1181,13 @@ class DataChannelIntegrationTest {
 			DataStream rx = bobStreamFut.get(10, TimeUnit.SECONDS);
 			assertArrayEquals("hello".getBytes(StandardCharsets.UTF_8), rx.read().get(5, TimeUnit.SECONDS));
 
-			// Canceling one caller's closeFuture() must not cancel another caller's closeFuture().
-			CompletableFuture<Void> canceledClose = aliceCh.closeFuture();
-			CompletableFuture<Void> observedClose = aliceCh.closeFuture();
+			// whenReady() completes with the connected channel; canceling one caller's whenClosed()
+			// must not cancel another caller's whenClosed().
+			assertSame(aliceCh, aliceCh.whenReady().get(5, TimeUnit.SECONDS));
+			CompletableFuture<Void> canceledClose = aliceCh.whenClosed();
+			CompletableFuture<Void> observedClose = aliceCh.whenClosed();
 			assertTrue(canceledClose.cancel(true));
-			assertFalse(observedClose.isDone(), "Canceling one closeFuture() must not affect other callers");
+			assertFalse(observedClose.isDone(), "Canceling one whenClosed() must not affect other callers");
 
 			// Canceling a pending read() must not prevent subsequent queued reads or FIN delivery.
 			CompletableFuture<byte[]> canceledRead = rx.read();
@@ -1196,7 +1199,7 @@ class DataChannelIntegrationTest {
 
 			aliceCh.close(0L, "done").get(5, TimeUnit.SECONDS);
 			observedClose.get(5, TimeUnit.SECONDS);
-			bobCh.closeFuture().get(5, TimeUnit.SECONDS);
+			bobCh.whenClosed().get(5, TimeUnit.SECONDS);
 
 			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
 			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
