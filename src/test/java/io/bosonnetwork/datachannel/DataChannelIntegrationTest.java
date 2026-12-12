@@ -73,6 +73,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -1109,10 +1110,12 @@ class DataChannelIntegrationTest {
 		CryptoIdentity bob = new CryptoIdentity();
 		InMemorySignalingBus bus = newBus();
 
+		CompletableFuture<DataChannel> bobChFut = new CompletableFuture<>();
 		CompletableFuture<DataStream> bobStream = new CompletableFuture<>();
 		CompletableFuture<DataStream> bobStream2 = new CompletableFuture<>();
 		CompletableFuture<byte[]> pausedOnFinalChunk = new CompletableFuture<>();
 		CompletableFuture<Void> stream2Ended = new CompletableFuture<>();
+		AtomicReference<Throwable> stream2Error = new AtomicReference<>();
 		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
 				.userId(alice.getId())
 				.deviceIdentity(alice)
@@ -1126,13 +1129,15 @@ class DataChannelIntegrationTest {
 						@Override
 						public void onStream(DataChannel channel, DataStream stream) {
 							if (!bobStream.isDone()) {
+								bobChFut.complete(channel);
 								// Pause immediately inside onStream so no chunks or FIN are delivered yet.
 								stream.pause();
 								bobStream.complete(stream);
 							} else {
 								// Pause synchronously inside dataHandler when the single chunk + FIN arrives.
 								bobStream2.complete(stream);
-								stream.endHandler(v -> stream2Ended.complete(null))
+								stream.exceptionHandler(stream2Error::set)
+										.endHandler(v -> stream2Ended.complete(null))
 										.handler(buf -> {
 											stream.pause();
 											pausedOnFinalChunk.complete(buf.getBytes());
@@ -1189,11 +1194,15 @@ class DataChannelIntegrationTest {
 			assertEquals(1, deliveredChunks.get(), "Stream must remain paused after fetch(1) demand is consumed");
 			assertFalse(ended.isDone(), "endHandler must wait while stream is paused");
 
-			// fetch(1) delivers part2 and exhausts demand back to 0; endHandler stays held until resumed.
+			// fetch(1) delivers part2 and exhausts demand back to 0; stream is already evicted once FIN
+			// and buffer drain complete, while endHandler stays held until resumed.
+			DataChannel bobCh = bobChFut.get(5, TimeUnit.SECONDS);
 			rx.fetch(1);
 			assertArrayEquals(part2, secondChunkDelivered.get(5, TimeUnit.SECONDS));
 			Thread.sleep(100);
 			assertFalse(ended.isDone(), "endHandler must wait while demand is 0");
+			assertEquals(0, await(bobCh.trackedStreamCount(), 5, TimeUnit.SECONDS),
+					"Completed receive-only stream must be evicted once FIN arrives and read buffer is empty");
 
 			// resume() observes EOF and fires endHandler.
 			rx.resume();
@@ -1203,7 +1212,8 @@ class DataChannelIntegrationTest {
 			System.arraycopy(part2, 0, expected, part1.length, part2.length);
 			assertArrayEquals(expected, received.getBytes());
 
-			// Pausing inside dataHandler on a single chunk + FIN must also hold endHandler until resume().
+			// Pausing inside dataHandler on a single chunk + FIN must hold endHandler until resume(),
+			// and closing the channel before resume() must not report CLOSED for that already-completed read.
 			DataStream s2 = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
 			byte[] finalChunk = "pause-on-final-chunk-fin".getBytes(StandardCharsets.UTF_8);
 			await(s2.end(Buffer.buffer(finalChunk)), 5, TimeUnit.SECONDS);
@@ -1211,6 +1221,11 @@ class DataChannelIntegrationTest {
 			Thread.sleep(100);
 			assertFalse(stream2Ended.isDone(),
 					"endHandler must not fire while paused inside dataHandler on the final chunk");
+			assertEquals(0, await(bobCh.trackedStreamCount(), 5, TimeUnit.SECONDS));
+
+			bobCh.close(0L, "done").get(5, TimeUnit.SECONDS);
+			assertNull(stream2Error.get(),
+					"Closing the channel must not report CLOSED for a stream whose read side already finished");
 			bobStream2.get(5, TimeUnit.SECONDS).resume();
 			stream2Ended.get(5, TimeUnit.SECONDS);
 
@@ -1224,21 +1239,49 @@ class DataChannelIntegrationTest {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
 		InMemorySignalingBus bus = newBus();
+		// Disable keepalive so the idle connection cannot accidentally wake native reads before resume().
+		DataChannelConfig noKeepaliveConfig = DataChannelConfig.builder()
+				.connectTimeout(Duration.ofSeconds(15))
+				.idleTimeout(Duration.ofSeconds(15))
+				.keepaliveInterval(Duration.ZERO)
+				.bindAddresses(List.of(localNonLoopbackIpv4()))
+				.build();
+
+		AtomicInteger streamIndex = new AtomicInteger();
 		CompletableFuture<DataChannel> ended = new CompletableFuture<>();
+		CompletableFuture<DataStream> pausedEndOnlyStream = new CompletableFuture<>();
+		CompletableFuture<Void> pausedEndOnlyEnded = new CompletableFuture<>();
+		CompletableFuture<byte[]> closeInHandlerPayload = new CompletableFuture<>();
+		CompletableFuture<Void> closeInHandlerEnded = new CompletableFuture<>();
+		AtomicReference<Throwable> closeInHandlerError = new AtomicReference<>();
 
 		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
 					.userId(alice.getId())
 					.deviceIdentity(alice)
-					.config(loopbackConfig())
+					.config(noKeepaliveConfig)
 					.build();
 				DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
 						.userId(bob.getId())
 						.deviceIdentity(bob)
-						.config(loopbackConfig())
+						.config(noKeepaliveConfig)
 						.incomingHandler((from, offer) -> new DataChannelListener() {
 							@Override
 							public void onStream(DataChannel channel, DataStream stream) {
-								stream.endHandler(v -> ended.complete(channel));
+								int idx = streamIndex.getAndIncrement();
+								if (idx == 0) {
+									stream.endHandler(v -> ended.complete(channel));
+								} else if (idx == 1) {
+									stream.pause();
+									stream.endHandler(v -> pausedEndOnlyEnded.complete(null));
+									pausedEndOnlyStream.complete(stream);
+								} else {
+									stream.exceptionHandler(closeInHandlerError::set)
+											.endHandler(v -> closeInHandlerEnded.complete(null))
+											.handler(buf -> {
+												closeInHandlerPayload.complete(buf.getBytes());
+												channel.close(0L, "done-in-final-callback");
+											});
+								}
 							}
 						})
 						.build()) {
@@ -1247,6 +1290,38 @@ class DataChannelIntegrationTest {
 			await(tx.end(), 5, TimeUnit.SECONDS);
 			DataChannel bobCh = ended.get(5, TimeUnit.SECONDS);
 			assertEquals(0, await(bobCh.trackedStreamCount(), 5, TimeUnit.SECONDS));
+
+			// Resuming a paused end-only stream on a genuinely idle connection (keepalive disabled)
+			// must still read FIN and fire endHandler.
+			DataStream tx2 = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			await(tx2.end(), 5, TimeUnit.SECONDS);
+			DataStream rx2 = pausedEndOnlyStream.get(5, TimeUnit.SECONDS);
+			Thread.sleep(150);
+			assertFalse(pausedEndOnlyEnded.isDone(), "Paused end-only stream must hold FIN until resumed");
+			rx2.resume();
+			pausedEndOnlyEnded.get(2, TimeUnit.SECONDS);
+			assertEquals(0, await(bobCh.trackedStreamCount(), 5, TimeUnit.SECONDS));
+
+			// Resetting an already-completed receive-only stream must not stash a writeError for its absent
+			// write direction and deliver it to a subsequently attached exceptionHandler.
+			await(rx2.reset(0x7L), 5, TimeUnit.SECONDS);
+			AtomicReference<Throwable> lateResetErr = new AtomicReference<>();
+			rx2.exceptionHandler(lateResetErr::set);
+			CountDownLatch flushed = new CountDownLatch(1);
+			bobCh.runOnContext(() -> bobCh.deferOnContext(flushed::countDown));
+			assertTrue(flushed.await(5, TimeUnit.SECONDS));
+			assertNull(lateResetErr.get(),
+					"Resetting a completed receive-only stream must not store an error for its absent write side");
+
+			// Closing the channel inline from the final dataHandler callback (payload + FIN together)
+			// must preserve clean EOF instead of replacing it with CLOSED.
+			DataStream tx3 = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			byte[] msg = "close-inline-on-final-chunk".getBytes(StandardCharsets.UTF_8);
+			await(tx3.end(Buffer.buffer(msg)), 5, TimeUnit.SECONDS);
+			assertArrayEquals(msg, closeInHandlerPayload.get(5, TimeUnit.SECONDS));
+			closeInHandlerEnded.get(5, TimeUnit.SECONDS);
+			assertNull(closeInHandlerError.get(),
+					"Inline channel close on final payload+FIN must not report CLOSED error");
 
 			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
 			bobMgr.closeAll().get(5, TimeUnit.SECONDS);

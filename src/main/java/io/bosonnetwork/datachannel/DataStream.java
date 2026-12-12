@@ -373,7 +373,7 @@ public final class DataStream implements ReadStream<Buffer>, WriteStream<Buffer>
 			maybeNotifyPendingErrors();
 		} else if (remoteFinReceived && bufferedReads.isEmpty()) {
 			maybeFinishRead();
-		} else if (dataHandler != null && demand > 0L) {
+		} else if (demand > 0L && !remoteFinReceived) {
 			channel.resumeStreamRead(this);
 		}
 		channel.maybeEvictStream(this);
@@ -460,34 +460,32 @@ public final class DataStream implements ReadStream<Buffer>, WriteStream<Buffer>
 	}
 
 	void failAll(Throwable error) {
-		boolean notifyRead = isReadable() && readError == null;
-		boolean notifyWrite = isWritable() && writeError == null;
-		if (readError == null) {
+		boolean notifyRead = isReadable() && readError == null
+				&& !(remoteFinReceived && bufferedReads.isEmpty());
+		boolean notifyWrite = isWritable() && writeError == null
+				&& !(localFinSent && pendingWrites.isEmpty());
+		if (notifyRead) {
 			readError = error;
 		}
-		if (writeError == null) {
+		if (notifyWrite) {
 			writeError = error;
 		}
 		bufferedReads.clear();
 		bufferedReadBytes = 0;
 		long removedBytes = 0L;
+		Throwable writeFailure = writeError != null ? writeError : error;
 		while (!pendingWrites.isEmpty()) {
 			PendingWrite pw = pendingWrites.poll();
 			if (pw != null) {
 				removedBytes += (pw.data.length - pw.offset);
-				pw.promise.tryFail(writeError);
+				pw.promise.tryFail(writeFailure);
 			}
 		}
 		if (removedBytes > 0L) {
 			queuedWriteBytes.addAndGet(-removedBytes);
 		}
 		if (notifyRead || notifyWrite) {
-			// Deliver the shared terminal error at most once to exceptionHandler.
-			if (exceptionHandler != null && !readErrorNotified && !writeErrorNotified) {
-				readErrorNotified = true;
-				writeErrorNotified = true;
-				notifyException(error);
-			}
+			maybeNotifyPendingErrors();
 		}
 	}
 
@@ -495,7 +493,7 @@ public final class DataStream implements ReadStream<Buffer>, WriteStream<Buffer>
 		boolean writeDone = !isWritable()
 				|| ((localFinSent || writeError != null) && pendingWrites.isEmpty());
 		boolean readDone = !isReadable()
-				|| (readError != null || (readEnded && bufferedReads.isEmpty()));
+				|| (readError != null || (remoteFinReceived && bufferedReads.isEmpty()));
 		return writeDone && readDone;
 	}
 

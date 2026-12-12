@@ -1538,6 +1538,9 @@ public final class DataChannel implements AutoCloseable {
 			if (res == null) {
 				break;
 			}
+			if (res.fin) {
+				stream.remoteFinReceived = true;
+			}
 			if (res.bytes > 0) {
 				byte[] chunk = new byte[res.bytes];
 				streamScratchBuf.flip();
