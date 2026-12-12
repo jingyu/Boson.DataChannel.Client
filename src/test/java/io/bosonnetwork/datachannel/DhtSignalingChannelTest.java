@@ -731,6 +731,38 @@ class DhtSignalingChannelTest {
 		}
 	}
 
+	@Test
+	void unsubscribeKeepsSubscriptionRetriedFromCancellationCallback() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
+		CompletableFuture<Void> originalGate = new CompletableFuture<>();
+		dht.subscribeGate = originalGate;
+
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(dht.asNode(), alice)) {
+			CompletableFuture<CompletableFuture<Void>> retry = new CompletableFuture<>();
+			ch.runOnContext(() -> ch.subscribePeer(bob.getId()).whenComplete((value, failure) -> {
+				if (failure instanceof CancellationException) {
+					retry.complete(ch.subscribePeer(bob.getId()));
+				} else {
+					retry.completeExceptionally(new AssertionError("Expected an unsubscribe cancellation", failure));
+				}
+			}));
+			awaitContext(ch);
+			dht.subscribeGate = CompletableFuture.completedFuture(null);
+			ch.unsubscribePeer(bob.getId());
+			retry.get(5, TimeUnit.SECONDS).get(5, TimeUnit.SECONDS);
+			assertEquals(2, dht.subscribeCalls.get());
+			assertEquals(1, dht.listeners.size());
+
+			ch.close();
+			awaitContext(ch);
+			assertTrue(dht.listeners.isEmpty(), "Close must cancel the retried subscription");
+		} finally {
+			originalGate.complete(null);
+		}
+	}
+
 	private static Value encryptedValue(CryptoIdentity slotIdentity, Id recipient, int seq, SignalMessage msg)
 			throws ChannelException {
 		return Value.encryptedBuilder()

@@ -229,8 +229,10 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		context.runOnContext(() -> {
 			InboundSlot slot = subscriptions.get(remotePeerId);
 			if (slot != null) {
-				int highestSeq = slot.forceCancel();
-				subscriptions.put(remotePeerId, new InboundSlot(context.failedFuture(new CancellationException()), highestSeq));
+				CancellationException cause = new CancellationException();
+				// Publish the watermark before settling the promise, which may run a retry inline.
+				subscriptions.put(remotePeerId, new InboundSlot(context.failedFuture(cause), slot.highestSeq));
+				slot.forceCancel(cause);
 			}
 		});
 	}
@@ -318,12 +320,13 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		context.runOnContext(() -> {
 			ChannelException closedErr = new ChannelException(
 					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed");
-			for (InboundSlot rec : subscriptions.values()) {
-				rec.forceCancel(closedErr);
-			}
+			List<InboundSlot> slots = new ArrayList<>(subscriptions.values());
 			subscriptions.clear();
 			outboundSlots.clear();
 			listeners.clear();
+			for (InboundSlot slot : slots) {
+				slot.forceCancel(closedErr);
+			}
 		});
 	}
 

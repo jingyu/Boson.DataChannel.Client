@@ -1110,6 +1110,9 @@ class DataChannelIntegrationTest {
 		InMemorySignalingBus bus = newBus();
 
 		CompletableFuture<DataStream> bobStream = new CompletableFuture<>();
+		CompletableFuture<DataStream> bobStream2 = new CompletableFuture<>();
+		CompletableFuture<byte[]> pausedOnFinalChunk = new CompletableFuture<>();
+		CompletableFuture<Void> stream2Ended = new CompletableFuture<>();
 		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
 				.userId(alice.getId())
 				.deviceIdentity(alice)
@@ -1122,9 +1125,19 @@ class DataChannelIntegrationTest {
 					.incomingHandler((from, offer) -> new DataChannelListener() {
 						@Override
 						public void onStream(DataChannel channel, DataStream stream) {
-							// Pause immediately inside onStream so no chunks or FIN are delivered yet.
-							stream.pause();
-							bobStream.complete(stream);
+							if (!bobStream.isDone()) {
+								// Pause immediately inside onStream so no chunks or FIN are delivered yet.
+								stream.pause();
+								bobStream.complete(stream);
+							} else {
+								// Pause synchronously inside dataHandler when the single chunk + FIN arrives.
+								bobStream2.complete(stream);
+								stream.endHandler(v -> stream2Ended.complete(null))
+										.handler(buf -> {
+											stream.pause();
+											pausedOnFinalChunk.complete(buf.getBytes());
+										});
+							}
 						}
 					})
 					.build()) {
@@ -1146,13 +1159,16 @@ class DataChannelIntegrationTest {
 			Buffer received = Buffer.buffer();
 			AtomicInteger deliveredChunks = new AtomicInteger();
 			CompletableFuture<byte[]> firstChunkDelivered = new CompletableFuture<>();
+			CompletableFuture<byte[]> secondChunkDelivered = new CompletableFuture<>();
 			CompletableFuture<Void> ended = new CompletableFuture<>();
 			rx.endHandler(v -> ended.complete(null))
 					.handler(buf -> {
 						received.appendBuffer(buf);
-						deliveredChunks.incrementAndGet();
-						if (!firstChunkDelivered.isDone()) {
+						int count = deliveredChunks.incrementAndGet();
+						if (count == 1) {
 							firstChunkDelivered.complete(buf.getBytes());
+						} else if (count == 2) {
+							secondChunkDelivered.complete(buf.getBytes());
 						}
 					});
 
@@ -1166,20 +1182,71 @@ class DataChannelIntegrationTest {
 			assertArrayEquals(part1, firstChunkDelivered.get(5, TimeUnit.SECONDS));
 			assertEquals(1, deliveredChunks.get());
 
-			// Send second chunk + FIN while demand is back to 0; must stay held until resume().
+			// Send second chunk + FIN while demand is back to 0; must stay held until fetched/resumed.
 			byte[] part2 = "second-chunk-fin".getBytes(StandardCharsets.UTF_8);
 			await(s.end(Buffer.buffer(part2)), 5, TimeUnit.SECONDS);
 			Thread.sleep(150);
 			assertEquals(1, deliveredChunks.get(), "Stream must remain paused after fetch(1) demand is consumed");
-			assertFalse(ended.isDone(), "endHandler must wait until stream is resumed");
+			assertFalse(ended.isDone(), "endHandler must wait while stream is paused");
 
-			// resume() drains remaining payload and fires endHandler.
+			// fetch(1) delivers part2 and exhausts demand back to 0; endHandler stays held until resumed.
+			rx.fetch(1);
+			assertArrayEquals(part2, secondChunkDelivered.get(5, TimeUnit.SECONDS));
+			Thread.sleep(100);
+			assertFalse(ended.isDone(), "endHandler must wait while demand is 0");
+
+			// resume() observes EOF and fires endHandler.
 			rx.resume();
 			ended.get(5, TimeUnit.SECONDS);
 			byte[] expected = new byte[part1.length + part2.length];
 			System.arraycopy(part1, 0, expected, 0, part1.length);
 			System.arraycopy(part2, 0, expected, part1.length, part2.length);
 			assertArrayEquals(expected, received.getBytes());
+
+			// Pausing inside dataHandler on a single chunk + FIN must also hold endHandler until resume().
+			DataStream s2 = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			byte[] finalChunk = "pause-on-final-chunk-fin".getBytes(StandardCharsets.UTF_8);
+			await(s2.end(Buffer.buffer(finalChunk)), 5, TimeUnit.SECONDS);
+			assertArrayEquals(finalChunk, pausedOnFinalChunk.get(5, TimeUnit.SECONDS));
+			Thread.sleep(100);
+			assertFalse(stream2Ended.isDone(),
+					"endHandler must not fire while paused inside dataHandler on the final chunk");
+			bobStream2.get(5, TimeUnit.SECONDS).resume();
+			stream2Ended.get(5, TimeUnit.SECONDS);
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void finOnlyStreamEndsWithoutADataHandler() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+		CompletableFuture<DataChannel> ended = new CompletableFuture<>();
+
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+					.userId(alice.getId())
+					.deviceIdentity(alice)
+					.config(loopbackConfig())
+					.build();
+				DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+						.userId(bob.getId())
+						.deviceIdentity(bob)
+						.config(loopbackConfig())
+						.incomingHandler((from, offer) -> new DataChannelListener() {
+							@Override
+							public void onStream(DataChannel channel, DataStream stream) {
+								stream.endHandler(v -> ended.complete(channel));
+							}
+						})
+						.build()) {
+			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
+			DataStream tx = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			await(tx.end(), 5, TimeUnit.SECONDS);
+			DataChannel bobCh = ended.get(5, TimeUnit.SECONDS);
+			assertEquals(0, await(bobCh.trackedStreamCount(), 5, TimeUnit.SECONDS));
 
 			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
 			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
@@ -1251,6 +1318,12 @@ class DataChannelIntegrationTest {
 			rx.resume();
 			drained.get(10, TimeUnit.SECONDS);
 			assertFalse(tx.writeQueueFull(), "writeQueueFull() must clear once drainHandler fires");
+
+			// Pipe may register only after the previous handler has already seen the queue drain.
+			CompletableFuture<Void> lateDrain = new CompletableFuture<>();
+			tx.drainHandler(v -> lateDrain.complete(null));
+			lateDrain.get(5, TimeUnit.SECONDS);
+
 			await(tx.end(), 5, TimeUnit.SECONDS);
 			assertArrayEquals(payload, bobReceived.get(10, TimeUnit.SECONDS));
 

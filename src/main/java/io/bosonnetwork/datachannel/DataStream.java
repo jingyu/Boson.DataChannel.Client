@@ -79,7 +79,8 @@ public final class DataStream implements ReadStream<Buffer>, WriteStream<Buffer>
 	// Cross-context write backpressure accounting (updated atomically on caller thread in write/end
 	// and decremented on channel.context as QUIC accepts or fails queued bytes).
 	final AtomicLong queuedWriteBytes = new AtomicLong();
-	final AtomicBoolean writeQueueWasFull = new AtomicBoolean();
+	private final AtomicBoolean writeQueueWasFull = new AtomicBoolean();
+	private final AtomicBoolean writeQueueFullObserved = new AtomicBoolean();
 	volatile int writeQueueMaxSize = DEFAULT_WRITE_QUEUE_MAX_SIZE;
 
 	// All mutable stream state below is owned exclusively by channel.context.
@@ -273,6 +274,7 @@ public final class DataStream implements ReadStream<Buffer>, WriteStream<Buffer>
 		int max = writeQueueMaxSize;
 		long queued = queuedWriteBytes.get();
 		if (queued >= max) {
+			writeQueueFullObserved.set(true);
 			writeQueueWasFull.set(true);
 			// Re-check in case channel.context drained the queue concurrently before writeQueueWasFull was set.
 			if (queuedWriteBytes.get() <= max / 2) {
@@ -288,9 +290,15 @@ public final class DataStream implements ReadStream<Buffer>, WriteStream<Buffer>
 		if (!isWritable() && handler != null) {
 			throw new IllegalStateException("Stream " + id + " is receive-only");
 		}
+		boolean observedFull = writeQueueFullObserved.getAndSet(false) && handler != null;
 		channel.runOnContext(() -> {
 			this.drainHandler = handler;
 			if (handler != null) {
+				// Pipe pauses its source before registering. A previous handler may have
+				// already consumed the drain notification before that pause took effect.
+				if (observedFull) {
+					writeQueueWasFull.set(true);
+				}
 				channel.deferOnContext(this::maybeNotifyDrain);
 			}
 		});
@@ -382,7 +390,7 @@ public final class DataStream implements ReadStream<Buffer>, WriteStream<Buffer>
 		if (readEnded || readError != null || !remoteFinReceived || !bufferedReads.isEmpty()) {
 			return;
 		}
-		if (dataHandler == null || demand <= 0L) {
+		if (demand <= 0L) {
 			return;
 		}
 		readEnded = true;
