@@ -48,9 +48,13 @@ import java.util.function.BiFunction;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
+import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.datagram.DatagramSocket;
+import io.vertx.core.net.NetClient;
+import io.vertx.core.net.NetServer;
+import io.vertx.core.net.NetSocket;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -69,7 +73,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -174,9 +177,8 @@ class DataChannelIntegrationTest {
 			public void onStream(DataChannel channel, DataStream stream) {
 				readAllStream(stream).thenCompose(bytes -> {
 					bobBidiReceived.complete(bytes);
-					byte[] reply = ("echo:" + new String(bytes, StandardCharsets.UTF_8))
-							.getBytes(StandardCharsets.UTF_8);
-					return stream.write(reply, true);
+					Buffer reply = Buffer.buffer("echo:" + new String(bytes, StandardCharsets.UTF_8));
+					return stream.end(reply).toCompletionStage();
 				});
 			}
 		};
@@ -207,18 +209,20 @@ class DataChannelIntegrationTest {
 			assertTrue(bidi.isBidirectional());
 			assertTrue(bidi.isLocalInitiated());
 			byte[] req = "hello-boson-datachannel".getBytes(StandardCharsets.UTF_8);
-			bidi.write(req, true).get(5, TimeUnit.SECONDS);
+			await(bidi.end(Buffer.buffer(req)), 5, TimeUnit.SECONDS);
 
 			assertArrayEquals(req, bobBidiReceived.get(5, TimeUnit.SECONDS));
 			byte[] reply = readAllStream(bidi).get(5, TimeUnit.SECONDS);
 			assertEquals("echo:hello-boson-datachannel", new String(reply, StandardCharsets.UTF_8));
-			assertNull(bidi.read().get(5, TimeUnit.SECONDS));
 
 			// Unidirectional stream Bob -> Alice
 			DataStream uni = bobCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
 			assertTrue(uni.isWritable());
+			assertFalse(uni.isReadable());
+			assertThrows(IllegalStateException.class, () -> uni.handler(buf -> {}));
+			assertThrows(IllegalStateException.class, uni::pause);
 			byte[] uniPayload = "unidirectional-push-message".getBytes(StandardCharsets.UTF_8);
-			uni.write(uniPayload, true).get(5, TimeUnit.SECONDS);
+			await(uni.end(Buffer.buffer(uniPayload)), 5, TimeUnit.SECONDS);
 			assertArrayEquals(uniPayload, aliceUniReceived.get(5, TimeUnit.SECONDS));
 
 			aliceCh.close(0L, "done").get(5, TimeUnit.SECONDS);
@@ -281,10 +285,10 @@ class DataChannelIntegrationTest {
 			int chunkSize = 32 * 1024;
 			for (int off = 0; off < totalBytes; off += chunkSize) {
 				int len = Math.min(chunkSize, totalBytes - off);
-				byte[] chunk = new byte[len];
-				System.arraycopy(payload, off, chunk, 0, len);
+				Buffer chunk = Buffer.buffer(len);
+				chunk.appendBytes(payload, off, len);
 				boolean fin = (off + len == totalBytes);
-				stream.write(chunk, fin).get(15, TimeUnit.SECONDS);
+				await(fin ? stream.end(chunk) : stream.write(chunk), 15, TimeUnit.SECONDS);
 			}
 
 			byte[] actualHash = bobReceivedHash.get(20, TimeUnit.SECONDS);
@@ -509,7 +513,7 @@ class DataChannelIntegrationTest {
 			// Verify end-to-end data flows on the converged channel.
 			DataStream s = aliceCh.openStream().get(5, TimeUnit.SECONDS);
 			byte[] msg = "glare-converged".getBytes(StandardCharsets.UTF_8);
-			s.write(msg, true).get(5, TimeUnit.SECONDS);
+			await(s.end(Buffer.buffer(msg)), 5, TimeUnit.SECONDS);
 			assertArrayEquals(msg, bobGotStream.get(5, TimeUnit.SECONDS));
 
 			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
@@ -563,7 +567,7 @@ class DataChannelIntegrationTest {
 
 				byte[] payload = "quic-over-turn-udp-relay".getBytes(StandardCharsets.UTF_8);
 				DataStream stream = aliceCh.openStream().get(5, TimeUnit.SECONDS);
-				stream.write(payload, true).get(5, TimeUnit.SECONDS);
+				await(stream.end(Buffer.buffer(payload)), 5, TimeUnit.SECONDS);
 				assertArrayEquals(payload, bobGotPayload.get(10, TimeUnit.SECONDS));
 
 				// Closing Alice must send TURN Refresh(Lifetime=0) DELETE.
@@ -622,22 +626,27 @@ class DataChannelIntegrationTest {
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
 			DataChannel bobCh = bobChannelFuture.get(15, TimeUnit.SECONDS);
 
-			// 1. Write exceeding stream window with fin=true queues pendingWrite; subsequent write MUST be rejected immediately.
+			// 1. Write exceeding stream window with FIN queues pendingWrite; subsequent non-empty write
+			//    MUST be rejected immediately, while a repeat empty end() is idempotent.
 			DataStream s1 = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
 			byte[] big = new byte[48 * 1024];
-			CompletableFuture<Void> w1 = s1.write(big, true);
+			Future<Void> w1 = s1.end(Buffer.buffer(big));
 			CompletionException afterFinEx = assertThrows(CompletionException.class,
-					() -> s1.write(new byte[]{1}, false).join());
-            assertInstanceOf(ChannelException.class, afterFinEx.getCause());
+					() -> s1.write(Buffer.buffer(new byte[]{1})).toCompletionStage().toCompletableFuture().join());
+			assertInstanceOf(ChannelException.class, afterFinEx.getCause());
 			assertEquals(ChannelException.ErrorCode.CLOSED, ((ChannelException) afterFinEx.getCause()).getCode());
+			Future<Void> repeatEnd = s1.end();
 
 			// 2. Re-entrant openStream() inside w1 completion callback (runs inline inside flushAllPendingWrites!)
 			//    must NOT throw ConcurrentModificationException.
-			CompletableFuture<DataStream> reentrantStreamFut = w1.thenCompose(v -> aliceCh.openUnidirectionalStream());
+			CompletableFuture<DataStream> reentrantStreamFut = w1.toCompletionStage().toCompletableFuture()
+					.thenCompose(v -> aliceCh.openUnidirectionalStream());
 			DataStream s2 = reentrantStreamFut.get(10, TimeUnit.SECONDS);
+			await(repeatEnd, 10, TimeUnit.SECONDS);
 
 			// 3. Re-entrant close() inside s2 write completion callback must also succeed cleanly.
-			CompletableFuture<Void> reentrantClose = s2.write(new byte[32 * 1024], true)
+			CompletableFuture<Void> reentrantClose = s2.end(Buffer.buffer(new byte[32 * 1024]))
+					.toCompletionStage().toCompletableFuture()
 					.thenCompose(v -> {
 						assertEquals(0, ContextualFuture.of(aliceCh.trackedStreamCount()).join(),
 								"Completed unidirectional streams must be evicted from streams map");
@@ -659,13 +668,8 @@ class DataChannelIntegrationTest {
 		DataChannelListener bobListener = new DataChannelListener() {
 			@Override
 			public void onStream(DataChannel channel, DataStream stream) {
-				stream.read().whenComplete((bytes, err) -> {
-					if (err != null) {
-						bobReadErr.complete(err);
-					} else {
-						stream.read().whenComplete((b2, e2) -> bobReadErr.complete(e2));
-					}
-				});
+				stream.exceptionHandler(bobReadErr::complete);
+				stream.handler(buf -> {});
 			}
 		};
 
@@ -683,8 +687,8 @@ class DataChannelIntegrationTest {
 
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
 			DataStream stream = aliceCh.openStream().get(5, TimeUnit.SECONDS);
-			stream.write("hello".getBytes(StandardCharsets.UTF_8), false).get(5, TimeUnit.SECONDS);
-			stream.reset(0x42L).get(5, TimeUnit.SECONDS);
+			await(stream.write(Buffer.buffer("hello")), 5, TimeUnit.SECONDS);
+			await(stream.reset(0x42L), 5, TimeUnit.SECONDS);
 
 			Throwable remoteErr = bobReadErr.get(10, TimeUnit.SECONDS);
 			assertNotNull(remoteErr);
@@ -855,7 +859,7 @@ class DataChannelIntegrationTest {
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
 			DataStream s = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
 			byte[] payload = "non-trickle-ok".getBytes(StandardCharsets.UTF_8);
-			s.write(payload, true).get(5, TimeUnit.SECONDS);
+			await(s.end(Buffer.buffer(payload)), 5, TimeUnit.SECONDS);
 			assertArrayEquals(payload, bobGot.get(10, TimeUnit.SECONDS));
 			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
 			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
@@ -903,34 +907,49 @@ class DataChannelIntegrationTest {
 			assertEquals(ChannelException.ErrorCode.QUIC_ERROR,
 					((ChannelException) limitEx.getCause()).getCode());
 
-			// 2. Queue read() on s1 BEFORE its first write; must stay pending instead of returning false EOF.
-			CompletableFuture<byte[]> preWriteRead = s1.read();
-			assertFalse(preWriteRead.isDone(), "Pre-write read() must remain pending until peer replies");
-
+			// 2. Attach handler/endHandler on s1 BEFORE its first write; must stay open instead of firing false EOF.
 			byte[] req = "hello-pre-write".getBytes(StandardCharsets.UTF_8);
-			s1.write(req, false).get(5, TimeUnit.SECONDS);
+			byte[] reply1 = "reply-after-pre-write".getBytes(StandardCharsets.UTF_8);
+			Buffer reply1Buf = Buffer.buffer();
+			CompletableFuture<byte[]> preWriteReply = new CompletableFuture<>();
+			AtomicBoolean prematureEnd = new AtomicBoolean();
+			s1.endHandler(v -> prematureEnd.set(true))
+					.handler(buf -> {
+						reply1Buf.appendBuffer(buf);
+						if (reply1Buf.length() >= reply1.length) {
+							// 3. Detach handler before Bob sends reply2 + FIN; remaining data must buffer safely.
+							s1.handler(null);
+							preWriteReply.complete(reply1Buf.getBytes());
+						}
+					});
+			assertFalse(prematureEnd.get(), "Pre-write handler must not observe premature EOF");
+
+			await(s1.write(Buffer.buffer(req)), 5, TimeUnit.SECONDS);
 
 			DataStream bobS1 = bobStream1.get(10, TimeUnit.SECONDS);
-			byte[] gotReq = bobS1.read().get(5, TimeUnit.SECONDS);
-			assertArrayEquals(req, gotReq);
+			Buffer bobReqBuf = Buffer.buffer();
+			CompletableFuture<byte[]> bobGotReq = new CompletableFuture<>();
+			bobS1.handler(buf -> {
+				bobReqBuf.appendBuffer(buf);
+				if (bobReqBuf.length() >= req.length) {
+					bobGotReq.complete(bobReqBuf.getBytes());
+				}
+			});
+			assertArrayEquals(req, bobGotReq.get(5, TimeUnit.SECONDS));
 
-			byte[] reply1 = "reply-after-pre-write".getBytes(StandardCharsets.UTF_8);
-			bobS1.write(reply1, false).get(5, TimeUnit.SECONDS);
-			assertArrayEquals(reply1, preWriteRead.get(5, TimeUnit.SECONDS),
-					"Pre-write read() must receive peer reply rather than null EOF");
+			await(bobS1.write(Buffer.buffer(reply1)), 5, TimeUnit.SECONDS);
+			assertArrayEquals(reply1, preWriteReply.get(5, TimeUnit.SECONDS),
+					"Pre-write handler must receive peer reply rather than premature EOF");
+			assertFalse(prematureEnd.get(), "Stream must not fire endHandler before peer FIN");
 
-			// 3. Cancel a pending read() before peer sends data; next read() must still receive the payload.
-			CompletableFuture<byte[]> canceledRead = s1.read();
-			assertTrue(canceledRead.cancel(true));
-
-			byte[] reply2 = "preserved-after-cancel".getBytes(StandardCharsets.UTF_8);
-			bobS1.write(reply2, true).get(5, TimeUnit.SECONDS);
+			byte[] reply2 = "preserved-while-detached".getBytes(StandardCharsets.UTF_8);
+			await(bobS1.end(Buffer.buffer(reply2)), 5, TimeUnit.SECONDS);
 
 			byte[] gotReply2 = readAllStream(s1).get(5, TimeUnit.SECONDS);
 			assertArrayEquals(reply2, gotReply2,
-					"Canceled read() future must not discard incoming QUIC stream data");
+					"Detaching data handler with handler(null) must buffer incoming QUIC stream data until re-attached");
 
-			s1.finish().get(5, TimeUnit.SECONDS);
+			await(s1.end(), 5, TimeUnit.SECONDS);
 			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
 			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
 		}
@@ -1085,12 +1104,11 @@ class DataChannelIntegrationTest {
 	}
 
 	@Test
-	void canceledBufferedReadPreservesPayload() throws Exception {
+	void pauseAndFetchPreserveBufferedPayloadAndControlDelivery() throws Exception {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
 		InMemorySignalingBus bus = newBus();
 
-		CompletableFuture<DataChannel> bobChFut = new CompletableFuture<>();
 		CompletableFuture<DataStream> bobStream = new CompletableFuture<>();
 		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
 				.userId(alice.getId())
@@ -1104,7 +1122,8 @@ class DataChannelIntegrationTest {
 					.incomingHandler((from, offer) -> new DataChannelListener() {
 						@Override
 						public void onStream(DataChannel channel, DataStream stream) {
-							bobChFut.complete(channel);
+							// Pause immediately inside onStream so no chunks or FIN are delivered yet.
+							stream.pause();
 							bobStream.complete(stream);
 						}
 					})
@@ -1112,35 +1131,55 @@ class DataChannelIntegrationTest {
 
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
 			DataStream s = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
-			byte[] payload = "buffered-chunk-must-survive-cancel".getBytes(StandardCharsets.UTF_8);
-			s.write(payload, true).get(5, TimeUnit.SECONDS);
+			byte[] part1 = "first-chunk-".getBytes(StandardCharsets.UTF_8);
+			await(s.write(Buffer.buffer(part1)), 5, TimeUnit.SECONDS);
 
-			DataChannel bobCh = bobChFut.get(10, TimeUnit.SECONDS);
 			DataStream rx = bobStream.get(10, TimeUnit.SECONDS);
-			// Wait briefly so payload + FIN are already drained into DataStream.bufferedReads.
+			assertFalse(rx.isWritable());
+			assertTrue(rx.isReadable());
+			assertThrows(IllegalStateException.class, () -> rx.setWriteQueueMaxSize(1024));
+			assertThrows(IllegalStateException.class, () -> rx.drainHandler(v -> {}));
+			CompletionException rxWriteEx = assertThrows(CompletionException.class,
+					() -> rx.write(Buffer.buffer("nope")).toCompletionStage().toCompletableFuture().join());
+			assertInstanceOf(ChannelException.class, rxWriteEx.getCause());
+
+			Buffer received = Buffer.buffer();
+			AtomicInteger deliveredChunks = new AtomicInteger();
+			CompletableFuture<byte[]> firstChunkDelivered = new CompletableFuture<>();
+			CompletableFuture<Void> ended = new CompletableFuture<>();
+			rx.endHandler(v -> ended.complete(null))
+					.handler(buf -> {
+						received.appendBuffer(buf);
+						deliveredChunks.incrementAndGet();
+						if (!firstChunkDelivered.isDone()) {
+							firstChunkDelivered.complete(buf.getBytes());
+						}
+					});
+
+			// While paused, nothing should be delivered even after the chunk reaches Bob.
 			Thread.sleep(150);
+			assertEquals(0, deliveredChunks.get(), "Paused stream must not deliver chunks before fetch/resume");
+			assertFalse(ended.isDone());
 
-			// Cancel a read() future while its context task is queued behind a paused task;
-			// the buffered payload must survive and be delivered to the next read().
-			CountDownLatch contextPaused = new CountDownLatch(1);
-			CountDownLatch resumeContext = new CountDownLatch(1);
-			bobCh.runOnContext(() -> {
-				contextPaused.countDown();
-				try {
-					resumeContext.await(5, TimeUnit.SECONDS);
-				} catch (InterruptedException e) {
-					Thread.currentThread().interrupt();
-				}
-			});
-			assertTrue(contextPaused.await(5, TimeUnit.SECONDS));
+			// fetch(1) delivers exactly one chunk and pauses again.
+			rx.fetch(1);
+			assertArrayEquals(part1, firstChunkDelivered.get(5, TimeUnit.SECONDS));
+			assertEquals(1, deliveredChunks.get());
 
-			CompletableFuture<byte[]> canceled = rx.read();
-			assertTrue(canceled.cancel(true));
-			resumeContext.countDown();
+			// Send second chunk + FIN while demand is back to 0; must stay held until resume().
+			byte[] part2 = "second-chunk-fin".getBytes(StandardCharsets.UTF_8);
+			await(s.end(Buffer.buffer(part2)), 5, TimeUnit.SECONDS);
+			Thread.sleep(150);
+			assertEquals(1, deliveredChunks.get(), "Stream must remain paused after fetch(1) demand is consumed");
+			assertFalse(ended.isDone(), "endHandler must wait until stream is resumed");
 
-			byte[] got = readAllStream(rx).get(5, TimeUnit.SECONDS);
-			assertArrayEquals(payload, got,
-					"Canceling a buffered read() while queued must not discard buffered payload");
+			// resume() drains remaining payload and fires endHandler.
+			rx.resume();
+			ended.get(5, TimeUnit.SECONDS);
+			byte[] expected = new byte[part1.length + part2.length];
+			System.arraycopy(part1, 0, expected, 0, part1.length);
+			System.arraycopy(part2, 0, expected, part1.length, part2.length);
+			assertArrayEquals(expected, received.getBytes());
 
 			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
 			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
@@ -1148,25 +1187,35 @@ class DataChannelIntegrationTest {
 	}
 
 	@Test
-	void callerCancelOnLifecycleAndStreamFuturesDoesNotBreakChannel() throws Exception {
+	void writeQueueBackpressureDrainHandlerAndCallerCancelIsolation() throws Exception {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
-		InMemorySignalingBus bus = new InMemorySignalingBus();
+		InMemorySignalingBus bus = newBus();
+
+		DataChannelConfig tightConfig = DataChannelConfig.builder()
+				.connectTimeout(Duration.ofSeconds(15))
+				.initialMaxData(32 * 1024L)
+				.initialMaxStreamData(16 * 1024L)
+				.streamReadBufferBytes(16 * 1024)
+				.bindAddresses(List.of(localNonLoopbackIpv4()))
+				.build();
+
 		CompletableFuture<DataChannel> bobChFut = new CompletableFuture<>();
 		CompletableFuture<DataStream> bobStreamFut = new CompletableFuture<>();
 
 		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
 				.userId(alice.getId())
 				.deviceIdentity(alice)
-				.config(loopbackConfig())
+				.config(tightConfig)
 				.build();
 			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
 					.userId(bob.getId())
 					.deviceIdentity(bob)
-					.config(loopbackConfig())
+					.config(tightConfig)
 					.incomingHandler((from, offer) -> new DataChannelListener() {
 						@Override
 						public void onStream(DataChannel channel, DataStream stream) {
+							stream.pause();
 							bobChFut.complete(channel);
 							bobStreamFut.complete(stream);
 						}
@@ -1175,11 +1224,35 @@ class DataChannelIntegrationTest {
 
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
 			DataStream tx = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
-			tx.write("hello".getBytes(StandardCharsets.UTF_8), false).get(5, TimeUnit.SECONDS);
+			tx.setWriteQueueMaxSize(16 * 1024);
+
+			CompletableFuture<Void> drained = new CompletableFuture<>();
+			tx.drainHandler(v -> drained.complete(null));
+
+			// Push 64 KiB (4x the 16 KiB stream flow-control window) while Bob is paused so QUIC backpressure
+			// keeps queuedWriteBytes above writeQueueMaxSize.
+			int totalBytes = 64 * 1024;
+			byte[] payload = new byte[totalBytes];
+			new Random(424242L).nextBytes(payload);
+			for (int off = 0; off < totalBytes; off += 16 * 1024) {
+				Buffer chunk = Buffer.buffer(16 * 1024);
+				chunk.appendBytes(payload, off, 16 * 1024);
+				tx.write(chunk);
+			}
+			assertTrue(tx.writeQueueFull(), "writeQueueFull() must reflect backpressure immediately");
 
 			DataChannel bobCh = bobChFut.get(10, TimeUnit.SECONDS);
 			DataStream rx = bobStreamFut.get(10, TimeUnit.SECONDS);
-			assertArrayEquals("hello".getBytes(StandardCharsets.UTF_8), rx.read().get(5, TimeUnit.SECONDS));
+			Thread.sleep(150);
+			assertFalse(drained.isDone(), "drainHandler must not fire while peer is paused and QUIC window is full");
+
+			// Resuming Bob drains QUIC receive window, unblocks Alice's pending writes, and fires drainHandler.
+			CompletableFuture<byte[]> bobReceived = readAllStream(rx);
+			rx.resume();
+			drained.get(10, TimeUnit.SECONDS);
+			assertFalse(tx.writeQueueFull(), "writeQueueFull() must clear once drainHandler fires");
+			await(tx.end(), 5, TimeUnit.SECONDS);
+			assertArrayEquals(payload, bobReceived.get(10, TimeUnit.SECONDS));
 
 			// whenReady() completes with the connected channel; canceling one caller's whenClosed()
 			// must not cancel another caller's whenClosed().
@@ -1189,20 +1262,163 @@ class DataChannelIntegrationTest {
 			assertTrue(canceledClose.cancel(true));
 			assertFalse(observedClose.isDone(), "Canceling one whenClosed() must not affect other callers");
 
-			// Canceling a pending read() must not prevent subsequent queued reads or FIN delivery.
-			CompletableFuture<byte[]> canceledRead = rx.read();
-			CompletableFuture<byte[]> liveRead = rx.read();
-			assertTrue(canceledRead.cancel(true));
-			tx.finish().get(5, TimeUnit.SECONDS);
-			assertNull(liveRead.get(5, TimeUnit.SECONDS),
-					"FIN must still complete subsequent pending readers after an earlier reader was canceled");
-
 			aliceCh.close(0L, "done").get(5, TimeUnit.SECONDS);
 			observedClose.get(5, TimeUnit.SECONDS);
 			bobCh.whenClosed().get(5, TimeUnit.SECONDS);
 
 			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
 			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void bidirectionalNetSocketTunnelPipesAcrossDataStream() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+
+		DataChannelConfig tightConfig = DataChannelConfig.builder()
+				.connectTimeout(Duration.ofSeconds(15))
+				.initialMaxData(128 * 1024L)
+				.initialMaxStreamData(64 * 1024L)
+				.streamReadBufferBytes(32 * 1024)
+				.bindAddresses(List.of(localNonLoopbackIpv4()))
+				.build();
+
+		// Upstream echo TCP server on Bob's side.
+		NetServer echoServer = vertx.createNetServer();
+		echoServer.connectHandler(sock -> sock.pipeTo(sock));
+		int echoPort = await(echoServer.listen(0, "127.0.0.1"), 5, TimeUnit.SECONDS).actualPort();
+
+		NetClient bobUpstreamClient = vertx.createNetClient();
+		NetServer aliceTunnelEntry = vertx.createNetServer();
+		NetClient appClient = vertx.createNetClient();
+
+		CompletableFuture<Void> bobInboundPipe = new CompletableFuture<>();
+		CompletableFuture<Void> bobOutboundPipe = new CompletableFuture<>();
+		CompletableFuture<Void> aliceInboundPipe = new CompletableFuture<>();
+		CompletableFuture<Void> aliceOutboundPipe = new CompletableFuture<>();
+
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(tightConfig)
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(tightConfig)
+					.incomingHandler((from, offer) -> new DataChannelListener() {
+						@Override
+						public void onStream(DataChannel channel, DataStream stream) {
+							// Pause stream until the upstream NetSocket connects, then pipe both directions.
+							stream.pause();
+							stream.setWriteQueueMaxSize(32 * 1024);
+							bobUpstreamClient.connect(echoPort, "127.0.0.1").onComplete(ar -> {
+								if (ar.failed()) {
+									stream.reset(1L);
+									bobInboundPipe.completeExceptionally(ar.cause());
+									bobOutboundPipe.completeExceptionally(ar.cause());
+									return;
+								}
+								NetSocket backend = ar.result();
+								backend.setWriteQueueMaxSize(32 * 1024);
+								stream.pipeTo(backend).onComplete(r -> {
+									if (r.succeeded()) {
+										bobInboundPipe.complete(null);
+									} else {
+										bobInboundPipe.completeExceptionally(r.cause());
+									}
+								});
+								backend.pipeTo(stream).onComplete(r -> {
+									if (r.succeeded()) {
+										bobOutboundPipe.complete(null);
+									} else {
+										bobOutboundPipe.completeExceptionally(r.cause());
+									}
+								});
+								stream.resume();
+							});
+						}
+					})
+					.build()) {
+
+			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
+
+			// Local TCP tunnel entry on Alice's side: each TCP socket opens a DataStream and pipes bidirectionally.
+			aliceTunnelEntry.connectHandler(frontend -> {
+				frontend.pause();
+				frontend.setWriteQueueMaxSize(32 * 1024);
+				aliceCh.openStream().whenComplete((stream, err) -> {
+					if (err != null) {
+						frontend.close();
+						aliceOutboundPipe.completeExceptionally(err);
+						aliceInboundPipe.completeExceptionally(err);
+						return;
+					}
+					stream.setWriteQueueMaxSize(32 * 1024);
+					frontend.pipeTo(stream).onComplete(r -> {
+						if (r.succeeded()) {
+							aliceOutboundPipe.complete(null);
+						} else {
+							aliceOutboundPipe.completeExceptionally(r.cause());
+						}
+					});
+					stream.pipeTo(frontend).onComplete(r -> {
+						if (r.succeeded()) {
+							aliceInboundPipe.complete(null);
+						} else {
+							aliceInboundPipe.completeExceptionally(r.cause());
+						}
+					});
+					frontend.resume();
+				});
+			});
+			int tunnelPort = await(aliceTunnelEntry.listen(0, "127.0.0.1"), 5, TimeUnit.SECONDS).actualPort();
+
+			// Pump 1 MiB through the TCP -> DataStream -> DataStream -> TCP echo -> back tunnel
+			// while reading concurrently on the same NetSocket.
+			int totalBytes = 1024 * 1024;
+			byte[] payload = new byte[totalBytes];
+			new Random(987654321L).nextBytes(payload);
+			byte[] expectedHash = sha256(payload);
+
+			NetSocket clientSock = await(appClient.connect(tunnelPort, "127.0.0.1"), 5, TimeUnit.SECONDS);
+			Buffer echoed = Buffer.buffer(totalBytes);
+			CompletableFuture<byte[]> echoedHash = new CompletableFuture<>();
+			clientSock.exceptionHandler(echoedHash::completeExceptionally);
+			clientSock.handler(buf -> {
+				echoed.appendBuffer(buf);
+				if (echoed.length() >= totalBytes) {
+					echoedHash.complete(sha256(echoed.getBytes()));
+				}
+			});
+
+			int chunkSize = 16 * 1024;
+			for (int off = 0; off < totalBytes; off += chunkSize) {
+				int len = Math.min(chunkSize, totalBytes - off);
+				Buffer chunk = Buffer.buffer(len);
+				chunk.appendBytes(payload, off, len);
+				await(clientSock.write(chunk), 15, TimeUnit.SECONDS);
+			}
+
+			assertArrayEquals(expectedHash, echoedHash.get(20, TimeUnit.SECONDS),
+					"1 MiB full-duplex NetSocket <-> DataStream tunnel echo must preserve exact bytes");
+
+			// Closing the client socket must propagate EOF cleanly across all 4 pipes.
+			await(clientSock.end(), 5, TimeUnit.SECONDS);
+			aliceOutboundPipe.get(10, TimeUnit.SECONDS);
+			bobInboundPipe.get(10, TimeUnit.SECONDS);
+			bobOutboundPipe.get(10, TimeUnit.SECONDS);
+			aliceInboundPipe.get(10, TimeUnit.SECONDS);
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		} finally {
+			await(appClient.close(), 5, TimeUnit.SECONDS);
+			await(aliceTunnelEntry.close(), 5, TimeUnit.SECONDS);
+			await(bobUpstreamClient.close(), 5, TimeUnit.SECONDS);
+			await(echoServer.close(), 5, TimeUnit.SECONDS);
 		}
 	}
 
@@ -1879,45 +2095,16 @@ class DataChannelIntegrationTest {
 	}
 
 	private static CompletableFuture<byte[]> readAllStream(DataStream stream) {
-		ByteArrayOutputStream out = new ByteArrayOutputStream();
+		Buffer out = Buffer.buffer();
 		CompletableFuture<byte[]> result = new CompletableFuture<>();
-		readNext(stream, out, result);
+		stream.exceptionHandler(result::completeExceptionally)
+				.endHandler(v -> result.complete(out.getBytes()))
+				.handler(out::appendBuffer);
 		return result;
 	}
 
-	private static void readNext(DataStream stream, ByteArrayOutputStream out, CompletableFuture<byte[]> result) {
-		while (true) {
-			CompletableFuture<byte[]> next = stream.read();
-			if (!next.isDone()) {
-				next.whenComplete((chunk, err) -> {
-					if (err != null) {
-						result.completeExceptionally(err);
-						return;
-					}
-					if (chunk == null) {
-						result.complete(out.toByteArray());
-						return;
-					}
-					out.write(chunk, 0, chunk.length);
-					readNext(stream, out, result);
-				});
-				return;
-			}
-			try {
-				byte[] chunk = next.join();
-				if (chunk == null) {
-					result.complete(out.toByteArray());
-					return;
-				}
-				out.write(chunk, 0, chunk.length);
-			} catch (CompletionException e) {
-				result.completeExceptionally(e.getCause() != null ? e.getCause() : e);
-				return;
-			} catch (Throwable t) {
-				result.completeExceptionally(t);
-				return;
-			}
-		}
+	private static <T> T await(Future<T> future, long timeout, TimeUnit unit) throws Exception {
+		return future.toCompletionStage().toCompletableFuture().get(timeout, unit);
 	}
 
 	private static byte[] sha256(byte[] data) {

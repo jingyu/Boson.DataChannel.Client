@@ -1513,8 +1513,8 @@ public final class DataChannel implements AutoCloseable {
 		}
 		int maxBuffer = config.getStreamReadBufferBytes();
 		while (!disposed && !stream.remoteFinReceived && stream.readError == null) {
-			if (!stream.hasActivePendingReaders() && stream.bufferedReadBytes >= maxBuffer) {
-				// Apply QUIC receive flow-control backpressure until the caller drains read().
+			if (!stream.canAcceptMoreReadBytes(maxBuffer)) {
+				// Apply QUIC receive flow-control backpressure until the caller consumes or resumes reading.
 				break;
 			}
 			streamScratchBuf.clear();
@@ -1542,7 +1542,7 @@ public final class DataChannel implements AutoCloseable {
 				byte[] chunk = new byte[res.bytes];
 				streamScratchBuf.flip();
 				streamScratchBuf.get(chunk);
-				stream.deliverReadChunk(chunk);
+				stream.onReadChunk(Buffer.buffer(chunk));
 			}
 			if (res.fin) {
 				stream.markRemoteFin();
@@ -1570,68 +1570,84 @@ public final class DataChannel implements AutoCloseable {
 	}
 
 	private void flushStreamWrites(Connection conn, DataStream stream) {
-		while (!disposed && !stream.pendingWrites.isEmpty() && stream.writeError == null) {
-			DataStream.PendingWrite entry = stream.pendingWrites.peek();
-			if (entry == null) {
-				break;
-			}
-			int remaining = entry.data.length - entry.offset;
-			int chunkLen = Math.min(remaining, streamScratchBuf.capacity());
-			boolean sendFin = entry.fin && (entry.offset + chunkLen == entry.data.length);
-
-			streamScratchBuf.clear();
-			if (chunkLen > 0) {
-				streamScratchBuf.put(entry.data, entry.offset, chunkLen);
-			}
-			streamScratchBuf.flip();
-
-			int written;
-			try {
-				written = conn.streamSend(stream.getId(), streamScratchBuf, sendFin);
-			} catch (QuicheException e) {
-				if (e.error() == QuicheError.STREAM_STOPPED || e.error() == QuicheError.STREAM_RESET) {
-					stream.failWrite(new ChannelException(ChannelException.ErrorCode.STREAM_RESET,
-							e.streamErrorCode(), "Stream " + stream.getId() + " stopped by peer", e));
-				} else {
-					stream.failWrite(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
-							"Stream write failed: " + e.getMessage(), e));
+		if (stream.flushingWrites) {
+			return;
+		}
+		stream.flushingWrites = true;
+		boolean acceptedAny = false;
+		try {
+			while (!disposed && !stream.pendingWrites.isEmpty() && stream.writeError == null) {
+				DataStream.PendingWrite entry = stream.pendingWrites.peek();
+				if (entry == null) {
+					break;
 				}
-				break;
-			}
+				int remaining = entry.data.length - entry.offset;
+				int chunkLen = Math.min(remaining, streamScratchBuf.capacity());
+				boolean sendFin = entry.fin && (entry.offset + chunkLen == entry.data.length);
 
-			if (written < 0) {
-				// QUIC flow-control window is full; request peer window update and wait for ACKs.
+				streamScratchBuf.clear();
+				if (chunkLen > 0) {
+					streamScratchBuf.put(entry.data, entry.offset, chunkLen);
+				}
+				streamScratchBuf.flip();
+
+				int written;
 				try {
-					conn.streamWritable(stream.getId(), 1);
-				} catch (QuicheException ignored) {
-					// Stream state may not accept watermark query yet; we also re-flush on every recv.
+					written = conn.streamSend(stream.getId(), streamScratchBuf, sendFin);
+				} catch (QuicheException e) {
+					if (e.error() == QuicheError.STREAM_STOPPED || e.error() == QuicheError.STREAM_RESET) {
+						stream.failWrite(new ChannelException(ChannelException.ErrorCode.STREAM_RESET,
+								e.streamErrorCode(), "Stream " + stream.getId() + " stopped by peer", e));
+					} else {
+						stream.failWrite(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
+								"Stream write failed: " + e.getMessage(), e));
+					}
+					break;
 				}
-				break;
-			}
 
-			entry.offset += written;
-			if (entry.offset == entry.data.length) {
-				if (entry.fin) {
-					stream.localFinSent = true;
+				if (written < 0) {
+					// QUIC flow-control window is full; request peer window update and wait for ACKs.
+					try {
+						conn.streamWritable(stream.getId(), 1);
+					} catch (QuicheException ignored) {
+						// Stream state may not accept watermark query yet; we also re-flush on every recv.
+					}
+					break;
 				}
-				stream.pendingWrites.poll();
-				if (stream.pendingWrites.isEmpty()) {
-					streamsWithPendingWrites.remove(stream.getId());
+
+				entry.offset += written;
+				if (written > 0) {
+					stream.recordWriteBytesAccepted(written);
+					acceptedAny = true;
 				}
-				maybeEvictStream(stream);
-				entry.promise.tryComplete();
-			} else if (written == 0) {
-				// Guard against unexpected zero-progress return on non-empty write.
-				break;
+				if (entry.offset == entry.data.length) {
+					if (entry.fin) {
+						stream.localFinSent = true;
+					}
+					stream.pendingWrites.poll();
+					if (stream.pendingWrites.isEmpty()) {
+						streamsWithPendingWrites.remove(stream.getId());
+					}
+					maybeEvictStream(stream);
+					entry.promise.tryComplete();
+				} else if (written == 0) {
+					// Guard against unexpected zero-progress return on non-empty write.
+					break;
+				}
 			}
+			if (stream.pendingWrites.isEmpty() || stream.writeError != null) {
+				streamsWithPendingWrites.remove(stream.getId());
+			}
+			maybeEvictStream(stream);
+		} finally {
+			stream.flushingWrites = false;
 		}
-		if (stream.pendingWrites.isEmpty() || stream.writeError != null) {
-			streamsWithPendingWrites.remove(stream.getId());
+		if (acceptedAny && !disposed && stream.writeError == null) {
+			context.deferOnContext(stream::maybeNotifyDrain);
 		}
-		maybeEvictStream(stream);
 	}
 
-	private boolean maybeEvictStream(DataStream stream) {
+	boolean maybeEvictStream(DataStream stream) {
 		if (stream.isFullyTerminated()) {
 			boolean removed = streams.remove(stream.getId(), stream);
 			streamsWithPendingWrites.remove(stream.getId());
@@ -1788,26 +1804,50 @@ public final class DataChannel implements AutoCloseable {
 
 	// ---- Stream operations invoked from DataStream ----------------------------------------------
 
+	<T extends @Nullable Object> Future<T> failedContextFuture(Throwable cause) {
+		return context.failedFuture(cause);
+	}
+
 	Future<Void> enqueueStreamWrite(DataStream stream, byte[] data, boolean fin) {
 		Promise<Void> promise = context.promise();
 		runOnContext(() -> {
 			Connection conn = quicConn;
 			if (state != ChannelState.CONNECTED || conn == null || conn.isClosed() || conn.isDraining()) {
+				stream.onWriteRejectedBeforeQueue(data.length);
 				promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
 						"Channel is closed"));
 				return;
 			}
 			if (stream.writeError != null) {
+				stream.onWriteRejectedBeforeQueue(data.length);
 				promise.tryFail(stream.writeError);
 				return;
 			}
 			if (stream.localFinQueued || stream.localFinSent) {
+				stream.onWriteRejectedBeforeQueue(data.length);
+				if (fin && data.length == 0) {
+					// Idempotent empty end(): mirror the original end() outcome.
+					Future<Void> existingEnd = stream.endFuture;
+					if (existingEnd != null) {
+						existingEnd.onComplete(ar -> {
+							if (ar.succeeded()) {
+								promise.tryComplete();
+							} else {
+								promise.tryFail(ar.cause());
+							}
+						});
+					} else {
+						promise.tryComplete();
+					}
+					return;
+				}
 				promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
 						"Stream " + stream.getId() + " write direction already finished"));
 				return;
 			}
 			if (fin) {
 				stream.localFinQueued = true;
+				stream.endFuture = promise.future();
 			}
 			stream.pendingWrites.add(new DataStream.PendingWrite(data, fin, promise));
 			streamsWithPendingWrites.add(stream.getId());
@@ -1818,53 +1858,12 @@ public final class DataChannel implements AutoCloseable {
 		return promise.future();
 	}
 
-	Future<byte @Nullable []> enqueueStreamRead(DataStream stream) {
-		Promise<byte @Nullable []> promise = context.promise();
-		runOnContext(() -> {
-			if (promise.future().isComplete()) {
-				return;
-			}
-			byte[] buffered = stream.bufferedReads.pollFirst();
-			if (buffered != null) {
-				stream.bufferedReadBytes -= buffered.length;
-				boolean evicted = maybeEvictStream(stream);
-				if (!promise.tryComplete(buffered)) {
-					stream.bufferedReads.addFirst(buffered);
-					stream.bufferedReadBytes += buffered.length;
-					if (evicted && !disposed) {
-						streams.putIfAbsent(stream.getId(), stream);
-					}
-					return;
-				}
-				Connection conn = quicConn;
-				if (conn != null && !disposed && state == ChannelState.CONNECTED) {
-					drainStreamRead(conn, stream);
-					driveQuicSend();
-				}
-				return;
-			}
-			if (stream.readError != null) {
-				maybeEvictStream(stream);
-				promise.tryFail(stream.readError);
-				return;
-			}
-			if (stream.remoteFinReceived) {
-				maybeEvictStream(stream);
-				promise.tryComplete();
-				return;
-			}
-			if (disposed || isClosed()) {
-				promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED, "Channel is closed"));
-				return;
-			}
-			stream.pendingReaders.add(promise);
-			Connection conn = quicConn;
-			if (conn != null && state == ChannelState.CONNECTED) {
-				drainStreamRead(conn, stream);
-				driveQuicSend();
-			}
-		});
-		return promise.future();
+	void resumeStreamRead(DataStream stream) {
+		Connection conn = quicConn;
+		if (conn != null && !disposed && state == ChannelState.CONNECTED) {
+			drainStreamRead(conn, stream);
+			driveQuicSend();
+		}
 	}
 
 	Future<Void> resetStream(DataStream stream, long errorCode) {
@@ -2112,6 +2111,10 @@ public final class DataChannel implements AutoCloseable {
 
 	void runOnContext(Runnable action) {
 		context.runOnContext(action);
+	}
+
+	void deferOnContext(Runnable action) {
+		context.deferOnContext(action);
 	}
 
 	private void cancelTimer(long timerId) {

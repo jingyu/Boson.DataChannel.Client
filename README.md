@@ -17,9 +17,10 @@ the negotiated transport path.
   signaling (`VERIFY_FINGERPRINT`), with optional Boson Ed25519 identity binding verification
   (`requireIdentityBinding(true)`).
 - **Streams with real backpressure and unreliable datagrams:**
-  - `DataStream` supports bidirectional and unidirectional streams with `CompletableFuture`
-    `read()` / `write(byte[], boolean fin)` / `finish()` / `reset(long)` backed by QUIC stream
-    and connection flow control.
+  - `DataStream` implements Vert.x `ReadStream<Buffer>` and `WriteStream<Buffer>` for bidirectional
+    and unidirectional QUIC streams (`handler`/`pause`/`resume`/`fetch`/`endHandler`,
+    `write`/`end`/`writeQueueFull`/`drainHandler`, `pipeTo(...)`, plus `reset(long)`) backed by
+    end-to-end QUIC stream and connection flow control.
   - `DataChannel.sendDatagram(byte[])` and `DataChannelListener.onDatagram(...)` carry unreliable
     low-latency datagrams bounded by `getMaxDatagramSize()`.
 - **Pluggable signaling SPI & compact CBOR wire format:** Decouples signaling behind
@@ -43,8 +44,8 @@ the negotiated transport path.
 | Type | Role |
 |---|---|
 | `DataChannelManager` | Coordinates outbound `openChannel(...)`, incoming offers, and simultaneous-open glare resolution |
-| `DataChannel` | Active QUIC-over-ICE peer session (`openStream`, `openUnidirectionalStream`, `sendDatagram`, `close`) |
-| `DataStream` | Bidirectional or unidirectional QUIC stream with flow-controlled `read`, `write`, `finish`, and `reset` |
+| `DataChannel` | Active QUIC-over-ICE peer session (`whenReady`, `whenClosed`, `openStream`, `openUnidirectionalStream`, `sendDatagram`, `close`) |
+| `DataStream` | Bidirectional or unidirectional QUIC stream implementing Vert.x `ReadStream<Buffer>` & `WriteStream<Buffer>` (plus `reset`) |
 | `DataChannelListener` | Event-loop callbacks (`onStateChanged`, `onStream`, `onDatagram`, `onClosed`) |
 | `DataChannelConfig` | Immutable channel settings (ALPN, timeouts, keepalive, flow-control windows, identity binding, ICE options) |
 | `SignalingChannel` | Pluggable signaling SPI (`send`, `onMessage`) |
@@ -130,11 +131,8 @@ DataChannelManager manager = DataChannelManager.builder(vertx, signaling)
         .incomingHandler((fromPeerId, offer) -> new DataChannelListener() {
             @Override
             public void onStream(DataChannel ch, DataStream stream) {
-                stream.read().thenAccept(chunk -> {
-                    if (chunk != null) {
-                        stream.write(chunk, true);
-                    }
-                });
+                // Echo incoming stream back to the peer with full Vert.x backpressure
+                stream.pipeTo(stream);
             }
 
             @Override
@@ -160,10 +158,18 @@ DataChannel channel = manager.openChannel(remotePeerId, new DataChannelListener(
 ### 3. Exchange streams and datagrams
 
 ```java
-// Reliable bidirectional stream
+// Reliable bidirectional stream (Vert.x ReadStream<Buffer> & WriteStream<Buffer>)
 DataStream stream = channel.openStream().join();
-stream.write("hello".getBytes(StandardCharsets.UTF_8), true).join();
-byte[] reply = stream.read().join(); // null on clean peer FIN
+stream.handler(buf -> {
+    // Handle incoming Buffer chunks
+}).endHandler(v -> {
+    // Peer sent QUIC FIN
+});
+stream.end(Buffer.buffer("hello"));
+
+// Pipe directly to/from a Vert.x NetSocket for a bidirectional P2P tunnel
+socket.pipeTo(stream);
+stream.pipeTo(socket);
 
 // Unreliable low-latency datagram
 channel.sendDatagram("ping".getBytes(StandardCharsets.UTF_8)).join();
@@ -198,7 +204,7 @@ Surefire runs with `-Xcheck:jni` enabled and covers:
 - Compact CBOR signaling round-trips, binary candidate packing, and DHT 808-byte budget trimming (`SignalCodecTest`)
 - TURN REST credential fetching, self-issued CWT bearer auth, 401 clock-skew retry, `HybridTrustManager` pinning, URI parsing, and no-cache behavior (`BosonIceServerProviderTest`)
 - Ephemeral ECDSA P-256 certificate generation and Boson Ed25519 identity binding verification (`ChannelCertificateTest`)
-- End-to-end QUIC-over-ICE bidirectional/unidirectional streams, 2 MiB tight-window flow-control backpressure, QUIC datagrams and `DATAGRAM_TOO_LARGE`, `VERIFY_FINGERPRINT` tamper rejection, Ed25519 identity binding pass/fail, simultaneous-open glare convergence, and live relay-only TURN-UDP data transfer + `Lifetime = 0` DELETE (`DataChannelIntegrationTest`)
+- End-to-end QUIC-over-ICE bidirectional/unidirectional streams, 2 MiB tight-window flow-control backpressure, `NetSocket <-> DataStream` full-duplex `pipeTo` tunneling, QUIC datagrams and `DATAGRAM_TOO_LARGE`, `VERIFY_FINGERPRINT` tamper rejection, Ed25519 identity binding pass/fail, simultaneous-open glare convergence, and live relay-only TURN-UDP data transfer + `Lifetime = 0` DELETE (`DataChannelIntegrationTest`)
 
 ## License
 
